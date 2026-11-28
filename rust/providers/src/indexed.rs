@@ -23,7 +23,7 @@ fn text(doc: &Document, selector: &str) -> String {
     clean(&doc.select(selector).first().text())
 }
 
-fn book(slug: &str, name: &str, thumb: Option<String>) -> Entry {
+pub(super) fn book(slug: &str, name: &str, thumb: Option<String>) -> Entry {
     Entry {
         external_id: slug.into(),
         preview: json!({

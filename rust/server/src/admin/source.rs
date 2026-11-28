@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, time::Duration};
 use umd_core::{capibara, catalog_metadata_only, CatalogDocument, CatalogItem, MAX_DOCUMENT_BYTES};
 use umd_providers::{browser_http, Provider, Site};
 use url::Url;
+use umd_core::torrent_sources::{provider_id as torrent_provider_id, PROVIDER as TORRENT_FEED};
 
 pub(super) const PROVIDERS: &[(&str, &str)] = &[
     ("animetmo", "AnimeTMO"),
@@ -23,6 +24,7 @@ pub(super) const PROVIDERS: &[(&str, &str)] = &[
     ("poseidon-hd2", "Poseidon HD2"),
     ("seriesflix", "Seriesflix"),
     ("umd-json-api", "Catálogo UMD externo"),
+    (TORRENT_FEED, "Feed BitTorrent"),
 ];
 #[derive(Clone)]
 pub(super) struct Config {
@@ -30,6 +32,7 @@ pub(super) struct Config {
     pub fixture_address: Option<std::net::SocketAddr>,
     pub disabled: Vec<String>,
     pub(super) bases: BTreeMap<String, Url>,
+    pub(super) torrent_providers: BTreeMap<String, String>,
     pub pages: u32,
     pub budget: Duration,
     pub operation: Duration,
@@ -56,7 +59,7 @@ impl Config {
             .collect();
         if disabled
             .iter()
-            .any(|s| !PROVIDERS.iter().any(|(id, _)| id == s))
+            .any(|s| !PROVIDERS.iter().any(|(id, _)| id == s) && !torrent_provider_id(s))
         {
             return Err("Unknown disabled provider".into());
         }
@@ -73,6 +76,11 @@ impl Config {
                         (id == "capibaratraductor").then(|| "https://capibaratraductor.com/".into())
                     })
             }) {
+                if id == TORRENT_FEED {
+                    let url = super::torrent_feed::feed_url(&raw).ok_or_else(|| format!("Invalid URL for {id}"))?;
+                    bases.insert(id.into(), url);
+                    continue;
+                }
                 let url = Url::parse(&format!("{}/", raw.trim_end_matches('/')))
                     .map_err(|_| format!("Invalid URL for {id}"))?;
                 if !matches!(url.scheme(), "http" | "https")
@@ -87,12 +95,20 @@ impl Config {
                 bases.insert(id.into(), url);
             }
         }
+        let mut torrent_providers = BTreeMap::new();
+        if let Some(raw) = var("UMD_CRAWLER_TORRENT_FEEDS") {
+            for (feed, url) in super::torrent_feed::parse_feeds(&raw)? {
+                bases.insert(feed.id.clone(), url);
+                torrent_providers.insert(feed.id, feed.name);
+            }
+        }
         let operation = number("UMD_CRAWLER_OPERATION_SECONDS", 180, 10, 1200)?;
         Ok(Self {
             #[cfg(test)]
             fixture_address: None,
             disabled,
             bases,
+            torrent_providers,
             pages: number("UMD_CRAWLER_PAGES_PER_PROVIDER", 2, 1, 100)? as u32,
             budget: Duration::from_secs(number("UMD_CRAWLER_MAX_MINUTES", 45, 1, 50)? * 60),
             operation: Duration::from_secs(operation),
@@ -107,6 +123,9 @@ impl Config {
                 1200,
             )?),
         })
+    }
+    pub(super) fn providers(&self) -> impl Iterator<Item = (&str, &str)> {
+        PROVIDERS.iter().copied().chain(self.torrent_providers.iter().map(|(id, name)| (id.as_str(), name.as_str())))
     }
     pub fn availability(&self, id: &str) -> Option<&'static str> {
         if self.disabled.iter().any(|v| v == id) {
@@ -160,6 +179,10 @@ pub(super) enum Source {
     },
 }
 async fn fetch(request: reqwest::RequestBuilder) -> ResultOf<Vec<u8>> {
+    fetch_bounded(request, MAX_DOCUMENT_BYTES).await
+}
+
+pub(super) async fn fetch_bounded(request: reqwest::RequestBuilder, limit: usize) -> ResultOf<Vec<u8>> {
     let mut res = request.send().await.map_err(|_| Failure::new("network"))?;
     if !res.status().is_success() {
         let status = res.status().as_u16();
@@ -194,7 +217,7 @@ async fn fetch(request: reqwest::RequestBuilder) -> ResultOf<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(|_| Failure::new("network"))? {
-        if chunk.len() > MAX_DOCUMENT_BYTES - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(Failure::new("parse_or_storage_error"));
         }
         bytes.extend_from_slice(&chunk);

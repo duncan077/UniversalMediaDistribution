@@ -316,6 +316,38 @@ Los 17 lectores de catálogo se ejecutan dentro de `umd-server`. Los 16 sitios v
 
 DoramasFlix usa los mapas del sitio y las páginas públicas. Si disponés de una clave de plataforma propia para su API, podés configurar `UMD_DORAMASFLIX_PLATFORM_KEY` en el proceso de UMD. El cliente envía esa clave únicamente al servicio GraphQL de DoramasFlix.
 
+### Proveedor BitTorrent del servidor
+
+Configurá `UMD_CRAWLER_TORRENT_FEEDS` con una lista JSON de los feeds HTTPS. Cada proveedor aparece con su nombre en `/admin`, mantiene su punto de reanudación y usa su propio intervalo del rastreador en las ejecuciones de `--scrape-once`. Usá un `id` estable que empiece con `torrent-feed-`, seguido de hasta 32 letras minúsculas, números o guiones. Podés configurar hasta 15 feeds con nombre.
+
+```json
+[
+  {"id":"torrent-feed-archivo","name":"Archivo","url":"https://archivo.example/feeds/torrents"},
+  {"id":"torrent-feed-videos","name":"Videos","url":"https://videos.example/torrents"}
+]
+```
+
+`UMD_CRAWLER_BASE_TORRENT_FEED` conserva su ID `torrent-feed` y sus datos existentes. Se puede usar junto a los feeds nuevos. Para desactivar un proveedor en todo el servidor, agregá su ID a `UMD_CRAWLER_DISABLED_PROVIDERS`. En la app, **Ajustes → Proveedores** permite activar o desactivar cada uno para el perfil actual. La ficha filtra los proveedores antes de ordenar las fuentes. Si varios de los habilitados ofrecen el mismo torrent, aparece una sola vez. Si indican archivos distintos, la app muestra el selector.
+
+Cada página admite hasta 500 registros y 2 MiB. La primera solicitud va a la URL configurada. Las siguientes agregan `?cursor=...` con el último cursor guardado. `cursor` identifica el punto posterior a los registros de la respuesta y debe avanzar en cada página con datos. `hasMore` indica si hay otra página disponible en ese momento. Cuando no hay novedades, el feed puede responder `{"items":[]}`. El servidor guarda las fuentes y el cursor en `catalog.db` en una misma transacción.
+
+```json
+{
+  "cursor": "42",
+  "hasMore": false,
+  "items": [
+    {
+      "target": {"title":"Película de ejemplo","subtype":"movie","releaseYear":2025},
+      "magnetUri": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+      "fileIndex": 0,
+      "name": "1080p"
+    }
+  ]
+}
+```
+
+`target` puede usar `catalogId` en lugar de título, subtipo y año. Para episodios, agregá `episode` con el número tal como aparece en el catálogo y `season` cuando el episodio pertenezca a una temporada numerada. `fileIndex` usa índices desde cero. Si lo omitís, la app muestra un selector. El feed también puede entregar `torrentMetadataBase64` con un `.torrent` público de hasta 512 KiB en lugar de `magnetUri`. Esta integración guarda el hash v1 de cada fuente y la app descubre pares por DHT. Los títulos deben existir en el catálogo para que se muestren las fuentes.
+
 ### Publicar una actualización
 
 El actualizador de UMD .NET puede usar el servidor Rust. Publicá primero el paquete con `PUT`, el token de administrador en `Authorization: Bearer …`, el tamaño en `Content-Length` y el SHA-256 hexadecimal en `X-UMD-SHA256`. El servidor devuelve la ruta de descarga en `relativePath`. Una carga interrumpida o con un hash incorrecto conserva el paquete anterior.

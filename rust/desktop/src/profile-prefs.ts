@@ -42,19 +42,19 @@ export function providerEnabled(profileId: string | null, id: string, storage: K
   return getProfilePref(profileId, "provider-enabled-" + id, storage) !== "false";
 }
 
-function providerPrefIds(profileId: string, keyPrefix: string, storage: KeyValueStore): string[] {
-  const scopedPrefix = profilePrefKey(profileId, keyPrefix);
+function providerPrefIds(profileId: string | null, keyPrefix: string, storage: KeyValueStore): string[] {
+  const scopedPrefix = profileId && profilePrefKey(profileId, keyPrefix);
   const providers = new Set<string>();
   for (let i = 0; i < storage.length; i++) {
     const key = storage.key(i);
     if (!key) continue;
-    if (key.startsWith(scopedPrefix)) providers.add(key.slice(scopedPrefix.length));
+    if (scopedPrefix && key.startsWith(scopedPrefix)) providers.add(key.slice(scopedPrefix.length));
     else if (key.startsWith(keyPrefix)) providers.add(key.slice(keyPrefix.length));
   }
   return [...providers];
 }
 
-export function disabledProvidersForProfile(profileId: string, storage: KeyValueStore = localStorage): string[] {
+export function disabledProvidersForProfile(profileId: string | null, storage: KeyValueStore = localStorage): string[] {
   return providerPrefIds(profileId, "provider-enabled-", storage).filter(id => !providerEnabled(profileId, id, storage));
 }
 

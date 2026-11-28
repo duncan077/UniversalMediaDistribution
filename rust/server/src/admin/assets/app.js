@@ -12,11 +12,11 @@ const names = {
   parse_or_storage_error: "Lectura / almacenamiento", unsupported: "No compatible",
   info: "Información", warning: "Advertencia", error: "Error", started: "Iniciado", stopping: "Deteniendo",
   updates: "Novedades", discovery: "Catálogo", detail: "Detalle", provider: "Proveedor", run: "Ejecución",
-  lifecycle: "Servicio", request: "Solicitud", configuration: "Configuración", updated: "Actualizado", http_error: "Error HTTP"
+  lifecycle: "Servicio", request: "Solicitud", configuration: "Configuración", import: "Importación", updated: "Actualizado", http_error: "Error HTTP"
 };
 let token = "", timer = null, refreshing = null, generation = 0, logGeneration = 0, before = null;
 let providerNames = new Map();
-let crawlerRunning = false, submittingCrawl = false, followedRun = null;
+let crawlerRunning = false, submittingCrawl = false, followedRun = null, importingCatalog = false;
 const intervalEdits = new Map(), savingIntervals = new Set();
 function text(id, value) { byId(id).textContent = value; }
 function showError(message) { text("error", message); byId("error").hidden = !message; }
@@ -262,9 +262,57 @@ byId("login").addEventListener("submit", async event => {
   try { await refresh(); poll(); } catch { token = ""; }
   finally { byId("connect").disabled = false; }
 });
+byId("import-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (importingCatalog || !token) return;
+  const input = byId("import-file");
+  const file = input.files?.[0];
+  if (!file) {
+    text("import-message", "Elegí un archivo JSON primero.");
+    return;
+  }
+  const replace = byId("import-replace").checked;
+  if (replace && !window.confirm("¿Seguro que querés reemplazar el catálogo completo del servidor?")) return;
+  const session = generation;
+  importingCatalog = true;
+  byId("import-submit").disabled = true;
+  byId("import-submit").textContent = "Importando…";
+  text("import-message", `Subiendo ${file.name} (${bytes(file.size)})…`);
+  try {
+    const raw = await file.text();
+    const response = await fetch(`/api/v1/admin/diagnostics/import-catalog?replace=${replace ? "true" : "false"}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        "Content-Type": "application/json"
+      },
+      body: raw,
+      cache: "no-store",
+      credentials: "omit",
+      signal: AbortSignal.timeout(120000)
+    });
+    if (session !== generation) return;
+    if (response.status === 401) throw new Error("La clave administrativa no es válida.");
+    const data = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(data?.message || `El servidor respondió HTTP ${response.status}.`);
+    input.value = "";
+    byId("import-replace").checked = false;
+    text("import-message", data.message);
+    await refresh();
+  } catch (error) {
+    if (session === generation) text("import-message", error.message);
+  } finally {
+    if (session === generation) {
+      importingCatalog = false;
+      byId("import-submit").disabled = false;
+      byId("import-submit").textContent = "Importar JSON";
+    }
+  }
+});
 byId("logout").addEventListener("click", () => {
   token = ""; generation++; logGeneration++; clearInterval(timer); before = null;
-  submittingCrawl = false; followedRun = null; text("crawl-message", "");
+  submittingCrawl = false; followedRun = null; importingCatalog = false; text("crawl-message", ""); text("import-message", "");
   intervalEdits.clear(); savingIntervals.clear(); text("interval-message", "");
   byId("signin").hidden = false; byId("dashboard").hidden = true;
   byId("logs").replaceChildren(); byId("providers").replaceChildren(); byId("runs").replaceChildren();

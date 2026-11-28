@@ -51,7 +51,7 @@ pub(crate) fn locations<'a>(base: &Url, xml: &'a str) -> impl Iterator<Item = Ur
     })
 }
 
-fn preview(path: &str, name: &str, thumb: Option<String>) -> Option<Entry> {
+pub(super) fn preview(path: &str, name: &str, thumb: Option<String>) -> Option<Entry> {
     let (section, slug) = path.split_once('/')?;
     if !segment(slug, 512) || name.trim().is_empty() {
         return None;
@@ -72,7 +72,7 @@ fn preview(path: &str, name: &str, thumb: Option<String>) -> Option<Entry> {
     })
 }
 
-fn cards(base: &Url, html: &str) -> Vec<Entry> {
+pub(super) fn cards(base: &Url, html: &str) -> Vec<Entry> {
     let doc = Document::from(html);
     let read_card = |a: dom_query::Selection<'_>| {
         let url = base

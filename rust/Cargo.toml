@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "providers", "server", "desktop/src-tauri"]
+members = ["core", "providers", "server", "crawler", "desktop/src-tauri"]
 default-members = ["core", "providers", "server"]
 resolver = "2"
 

@@ -268,6 +268,7 @@ pub async fn add_download(
     metadata: Option<String>,
     private_trackers: Option<Vec<PrivateTracker>>,
     force_private: Option<bool>,
+    file_index: Option<u16>,
     profile_id: Option<uuid::Uuid>,
     store: State<'_, umd_core::CatalogStore>,
 ) -> CommandResult<Option<usize>> {
@@ -281,7 +282,13 @@ pub async fn add_download(
             })
         });
     let private = marked || private_trackers.is_some() || force_private == Some(true);
+    if file_index.is_some() && (private || metadata.is_some()) {
+        return Err("La selección del catálogo requiere un magnet público.".into());
+    }
     let magnet = magnet.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if file_index.is_some() && magnet.is_none() {
+        return Err("La selección del catálogo requiere un magnet público.".into());
+    }
     let parsed_magnet = magnet
         .map(|s| {
             if s.len() > 16384 || !s.starts_with("magnet:?") {
@@ -294,7 +301,7 @@ pub async fn add_download(
         .as_ref()
         .map(|m| m.as_id20().ok_or("Se requiere un torrent v1 o híbrido."))
         .transpose()?;
-    let (source, hash, use_private) = if let (Some(text), Some(hash), false, None) =
+    let (mut source, hash, use_private) = if let (Some(text), Some(hash), false, None) =
         (magnet, expected, private, metadata.as_ref())
     {
         (AddTorrent::from_url(text.to_owned()), hash, false)
@@ -420,11 +427,26 @@ pub async fn add_download(
             .await?
             .ok_or("No se pudo iniciar BitTorrent.")?
     };
+    let mut initial_peers = None;
+    if let Some(index) = file_index {
+        let resolved = lookup_public_video_torrent(&session, &hash.as_string()).await?;
+        if !resolved.info.iter_file_details().nth(usize::from(index)).is_some_and(|file| {
+            let attrs = file.attrs();
+            file.len > 0 && !attrs.symlink && !attrs.padding && file.filename.to_pathbuf().file_name().and_then(|name| name.to_str())
+                .is_some_and(umd_core::torrent_sources::video_file)
+        }) {
+            return Err("El archivo de video indicado no está en el torrent.".into());
+        }
+        initial_peers = Some(resolved.seen_peers);
+        source = AddTorrent::from_bytes(resolved.torrent_bytes);
+    }
     let task = session.add_torrent(
         source,
         Some(AddTorrentOptions {
             sub_folder: Some(hash.as_string()),
             overwrite: use_private,
+            only_files: file_index.map(|index| vec![usize::from(index)]),
+            initial_peers,
             ..Default::default()
         }),
     );
@@ -438,6 +460,18 @@ pub async fn add_download(
                 e.to_string()
             }
         })?;
+    if let (Some(index), librqbit::AddTorrentResponse::AlreadyManaged(id, _)) = (file_index, &response) {
+        let index = usize::from(index);
+        let api = Api::new(session.clone(), None);
+        let id = TorrentIdOrHash::Id(*id);
+        let details = api.api_torrent_details(id).map_err(|e| e.to_string())?;
+        let mut included: std::collections::HashSet<_> = details.files.unwrap_or_default().iter()
+            .enumerate().filter_map(|(i, file)| file.included.then_some(i)).collect();
+        if included.insert(index) {
+            api.api_torrent_action_update_only_files(id, &included).await
+                .map_err(|_| "No se pudo agregar el archivo a la descarga.")?;
+        }
+    }
     if let Some(id) = profile_id {
         store.for_profile(id).map_err(|e| e.to_string())?;
         let key = format!(
@@ -458,6 +492,50 @@ pub async fn add_download(
     Ok(response
         .into_handle()
         .map(|h| h.id() + if use_private { PRIVATE_ID } else { 0 }))
+}
+
+async fn lookup_public_video_torrent(
+    session: &Arc<Session>,
+    hash: &str,
+) -> CommandResult<librqbit::ListOnlyResponse> {
+    let hash = umd_core::torrent_sources::canonical_hash(hash)
+        .and_then(|hash| hash.parse().ok())
+        .ok_or("Identificador de torrent inválido.")?;
+    let cached = session.get(TorrentIdOrHash::Hash(hash))
+        .and_then(|handle| handle.with_metadata(|metadata| metadata.torrent_bytes.clone()).ok());
+    let source = match cached {
+        Some(bytes) => AddTorrent::from_bytes(bytes),
+        None => AddTorrent::from_url(format!("magnet:?xt=urn:btih:{}", hash.as_string())),
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(45),
+        session.add_torrent(
+            source,
+            Some(AddTorrentOptions { list_only: true, ..Default::default() }),
+        ),
+    ).await.map_err(|_| "Ningún par respondió a tiempo con los metadatos del torrent.")?
+        .map_err(|_| "No se pudieron leer los metadatos del torrent.")?;
+    match result {
+        librqbit::AddTorrentResponse::ListOnly(result) if !result.info.info().private => Ok(result),
+        _ => Err("El catálogo requiere un torrent público válido.".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn inspect_catalog_torrent(
+    hash: String,
+    downloads: State<'_, Downloads>,
+) -> CommandResult<Vec<(u16, String)>> {
+    let session = downloads.public(true, true).await?.ok_or("No se pudo iniciar BitTorrent.")?;
+    let result = lookup_public_video_torrent(&session, &hash).await?;
+    Ok(result.info.iter_file_details().enumerate().filter_map(|(index, file)| {
+        let index = u16::try_from(index).ok()?;
+        let attrs = file.attrs();
+        let path = file.filename.to_pathbuf();
+        let name = path.file_name()?.to_str()?;
+        (file.len > 0 && !attrs.symlink && !attrs.padding && umd_core::torrent_sources::video_file(name))
+            .then(|| (index, path.to_string_lossy().into_owned()))
+    }).take(500).collect())
 }
 
 #[derive(Serialize)]

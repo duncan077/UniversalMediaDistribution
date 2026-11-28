@@ -45,6 +45,8 @@ export function setupProvider(onAdded: (item: CatalogItem, openDetails: boolean)
   const explorePrefs = document.getElementById("provider-preferences")!;
   const settingsPrefs = document.getElementById("settings-provider-preferences")!;
   const prefBoxes: { box: HTMLInputElement; id: string; kind: "enabled" | "favorite" }[] = [];
+  let torrentProviders: {id: string; name: string}[] = [];
+  let torrentGeneration = 0;
 
   const syncPrefs = (profileId: string | null) => {
     for (const { box, id, kind } of prefBoxes) {
@@ -81,6 +83,30 @@ export function setupProvider(onAdded: (item: CatalogItem, openDetails: boolean)
     label.append(box, " " + text);
     return label;
   }
+  function renderTorrentPrefs() {
+    for (const row of settingsPrefs.querySelectorAll("[data-torrent-provider]")) row.remove();
+    for (let index = prefBoxes.length - 1; index >= 0; index--) {
+      if (!prefBoxes[index].box.isConnected) prefBoxes.splice(index, 1);
+    }
+    for (const {id, name} of torrentProviders) {
+      const row = document.createElement("li");
+      row.dataset.torrentProvider = id;
+      const label = preferenceBox(id, "enabled", id === "torrent-feed" ? ui("Torrents del servidor") : ui("{0} (BitTorrent)", name));
+      label.className = "toggle-row";
+      row.append(label);
+      settingsPrefs.append(row);
+    }
+    syncPrefs(activeProfileId());
+  }
+  async function refreshTorrentPrefs() {
+    const request = ++torrentGeneration;
+    try {
+      const providers = await invoke<typeof torrentProviders>("catalog_torrent_providers");
+      if (request !== torrentGeneration || JSON.stringify(providers) === JSON.stringify(torrentProviders)) return;
+      torrentProviders = providers;
+      renderTorrentPrefs();
+    } catch { /* Keep the last successful list during a connection failure. */ }
+  }
   function renderPrefs() {
     prefBoxes.length = 0;
     const explore = document.createDocumentFragment();
@@ -97,10 +123,17 @@ export function setupProvider(onAdded: (item: CatalogItem, openDetails: boolean)
     }
     explorePrefs.replaceChildren(explore);
     settingsPrefs.replaceChildren(settings);
-    syncPrefs(activeProfileId());
+    renderTorrentPrefs();
   }
   renderPrefs();
   void windowProfile().then(({ activeId }) => syncPrefs(activeId)).catch(() => {});
+  document.getElementById("settings-open")!.addEventListener("click", () => void refreshTorrentPrefs());
+  window.addEventListener("umd-server-changed", () => {
+    ++torrentGeneration;
+    torrentProviders = [];
+    renderTorrentPrefs();
+    if (document.querySelector<HTMLDialogElement>("#settings-dialog")?.open) void refreshTorrentPrefs();
+  });
   type Location = {id:string;name:string;base:string};
   const settings = document.getElementById("source-settings") as HTMLFormElement;
   const choose = document.getElementById("source-settings-site") as HTMLSelectElement;

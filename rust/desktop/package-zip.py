@@ -45,6 +45,8 @@ def add_tree(archive, root, prefix):
 
 
 def package(binary, output, linux_vlc):
+    if binary.resolve().name != EXECUTABLE:
+        raise ValueError(f"Expected the UMD desktop executable ({EXECUTABLE}), got {binary}")
     arch = binary_architecture(binary)
     runtime = f"{'win' if WINDOWS else 'linux'}-{arch}"
     version = CONFIG["version"]
@@ -95,7 +97,7 @@ def package(binary, output, linux_vlc):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, help="Native release executable already built from this checkout")
+    parser.add_argument("--binary", type=Path, help=f"Existing release {EXECUTABLE} from this checkout")
     parser.add_argument("--linux-vlc", type=Path, help="Existing output of eng/linux/bundle-vlc.py")
     parser.add_argument("--output", type=Path, default=WORKSPACE.parent / "artifacts/desktop")
     args = parser.parse_args()

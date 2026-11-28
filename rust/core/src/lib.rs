@@ -15,6 +15,7 @@ mod reconcile;
 mod reconcile_catalog;
 mod store;
 mod thumbnails;
+pub mod torrent_sources;
 mod user_state;
 mod watch_party;
 pub use watch_party::{PartyCommand, PartyContent};

@@ -12,6 +12,124 @@ use umd_core::{CatalogDocument, CatalogStore};
 const TOKEN: &str = "administrative-test-token-32-bytes";
 const EXTERNAL: &str = "umd-json-api";
 
+#[tokio::test]
+async fn torrent_feeds_resume_filter_and_deduplicate_the_requested_episode() {
+    use std::sync::Mutex;
+    use umd_core::torrent_sources::PROVIDER;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let named_requests = Arc::new(Mutex::new(Vec::new()));
+    let named_observed = named_requests.clone();
+    let named = "torrent-feed-archivo";
+    let disabled = "torrent-feed-disabled";
+    let series = uuid::Uuid::from_u128(1001);
+    let movie = uuid::Uuid::from_u128(1002);
+    let remake = uuid::Uuid::from_u128(1003);
+    let pack = "0123456789abcdef0123456789abcdef01234567";
+    let old_movie = "abcdef0123456789abcdef0123456789abcdef01";
+    let named_only = "b123456789abcdef0123456789abcdef01234567";
+    let addr = fixture(Router::new().route("/", get(move |Query(query): Query<std::collections::HashMap<String, String>>| {
+        let observed = observed.clone();
+        async move {
+            let cursor = query.get("cursor").cloned();
+            observed.lock().unwrap().push(cursor.clone());
+            Json(match cursor.as_deref() {
+                None => json!({"cursor":"one", "hasMore":true, "items":[
+                    {"target":{"catalogId":series,"season":1,"episode":"1"},"magnetUri":format!("magnet:?xt=urn:btih:{pack}&tr=https%3A%2F%2Fexample.invalid%2Fsecret"),"fileIndex":3,"name":"Episodio uno"},
+                    {"target":{"catalogId":series,"season":1,"episode":"1"},"magnetUri":format!("magnet:?xt=urn:btih:{pack}"),"fileIndex":3,"name":"Episodio uno"},
+                    {"target":{"catalogId":series,"season":1,"episode":"1"},"magnetUri":format!("magnet:?xt=urn:btih:{pack}&x.umd.private=1"),"fileIndex":9}
+                ]}),
+                Some("one") => json!({"cursor":"two", "items":[
+                    {"target":{"catalogId":series,"season":2,"episode":"1"},"magnetUri":format!("magnet:?xt=urn:btih:{pack}"),"fileIndex":7},
+                    {"target":{"title":"Demo","subtype":"movie","releaseYear":2000},"magnetUri":format!("magnet:?xt=urn:btih:{old_movie}"),"fileIndex":0}
+                ]}),
+                _ => json!({"items":[]}),
+            })
+        }
+    })).route("/archive", get(move |Query(query): Query<std::collections::HashMap<String, String>>| {
+        let observed = named_observed.clone();
+        async move {
+            let cursor = query.get("cursor").cloned();
+            observed.lock().unwrap().push(cursor.clone());
+            Json(match cursor.as_deref() {
+                None => json!({"cursor":"archive-1", "items":[
+                    {"target":{"catalogId":series,"season":1,"episode":"1"},"magnetUri":format!("magnet:?xt=urn:btih:{pack}"),"name":"Archivo", "seeders":12},
+                    {"target":{"catalogId":series,"season":1,"episode":"1"},"magnetUri":format!("magnet:?xt=urn:btih:{named_only}"),"fileIndex":0}
+                ]}),
+                Some("archive-1") => json!({"cursor":"archive-2", "items":[
+                    {"target":{"catalogId":series,"season":2,"episode":"1"},"magnetUri":format!("magnet:?xt=urn:btih:{pack}"),"fileIndex":8}
+                ]}),
+                _ => json!({"items":[]}),
+            })
+        }
+    }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = setup(&dir, addr, PROVIDER);
+    let mut config = state.admin.0.config.clone();
+    config.bases.insert(PROVIDER.into(), format!("http://{addr}/").parse().unwrap());
+    let named_config = json!([
+        {"id":named,"name":"Archivo","url":format!("http://{addr}/archive")},
+        {"id":disabled,"name":"Deshabilitado","url":format!("http://{addr}/disabled")}
+    ]);
+    for (feed, url) in torrent_feed::parse_feeds(&named_config.to_string()).unwrap() {
+        config.bases.insert(feed.id.clone(), url);
+        config.torrent_providers.insert(feed.id, feed.name);
+    }
+    config.disabled.push(disabled.into());
+    state.admin = Admin::configured(dir.path(), config).unwrap();
+    let document = CatalogDocument::parse(&serde_json::to_vec(&json!({
+        "format":"universal-media-distribution.catalog", "version":1, "items":[
+            {"syncId":series,"name":"Temporadas","mediaType":"movie","subtype":"series","seasons":[
+                {"number":1,"units":[{"kind":"episode","displayNumber":"1"}]},
+                {"number":2,"units":[{"kind":"episode","displayNumber":"1"}]}]},
+            {"syncId":movie,"name":"Demo","mediaType":"movie","subtype":"movie","releaseYear":2000},
+            {"syncId":remake,"name":"Demo","mediaType":"movie","subtype":"movie","releaseYear":2020}
+        ]
+    })).unwrap()).unwrap();
+    state.catalog.import(&document, false).unwrap();
+    let app = crate::router(state.clone());
+    for _ in 0..3 {
+        assert_eq!(request(&app, "/crawl", true, "POST", json!({"providerId":PROVIDER})).await.0, 202);
+        state.admin.finish_manual().await.unwrap();
+    }
+    assert_eq!(*requests.lock().unwrap(), [None, Some("one".into()), Some("two".into())]);
+    let get = |path: String| {
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 100_000).await.unwrap()).unwrap()
+        }
+    };
+    let season_one = get(format!("/api/v1/catalog/items/{series}/torrent-sources?season=1&episode=1")).await;
+    assert_eq!(season_one, json!([{"infoHashV1":pack,"fileIndex":3,"name":"Episodio uno","seeders":null,"providers":[PROVIDER]}]));
+    let season_two = get(format!("/api/v1/catalog/items/{series}/torrent-sources?season=2&episode=1")).await;
+    assert_eq!(season_two[0]["fileIndex"], 7);
+    assert_eq!(get(format!("/api/v1/catalog/items/{series}/torrent-sources?episode=1")).await, json!([]));
+    assert_eq!(get(format!("/api/v1/catalog/items/{movie}/torrent-sources")).await[0]["infoHashV1"], old_movie);
+    assert_eq!(get(format!("/api/v1/catalog/items/{remake}/torrent-sources")).await, json!([]));
+    assert!(!get(format!("/api/v1/catalog/items/{series}")).await.to_string().contains(pack));
+    let providers = get("/api/v1/catalog/torrent-providers".into()).await;
+    assert_eq!(providers, json!([{"id":PROVIDER,"name":"Feed BitTorrent"},{"id":named,"name":"Archivo"}]));
+    let (_, diagnostics) = request(&app, "", true, "GET", Value::Null).await;
+    assert!(diagnostics["providers"].as_array().unwrap().iter().any(|provider| provider["id"] == named));
+    assert_eq!(request(&app, "/crawl", true, "POST", json!({"providerId":disabled})).await.0, 400);
+    for _ in 0..2 {
+        assert_eq!(request(&app, "/crawl", true, "POST", json!({"providerId":named})).await.0, 202);
+        state.admin.finish_manual().await.unwrap();
+    }
+    assert_eq!(*named_requests.lock().unwrap(), [None, Some("archive-1".into())]);
+    let route = format!("/api/v1/catalog/items/{series}/torrent-sources");
+    let both = get(format!("{route}?season=1&episode=1")).await;
+    assert_eq!(both.as_array().unwrap().len(), 2);
+    assert_eq!(both[0], json!({"infoHashV1":pack,"fileIndex":3,"name":"Archivo","seeders":12,"providers":[PROVIDER,named]}));
+    assert_eq!(both[1]["infoHashV1"], named_only);
+    assert_eq!(get(format!("{route}?season=1&episode=1&excludeProviders={named}")).await, season_one);
+    assert_eq!(get(format!("{route}?season=1&episode=1&excludeProviders={PROVIDER}")).await[0]["providers"], json!([named]));
+    assert_eq!(get(format!("{route}?season=1&episode=1&excludeProviders={PROVIDER}%2C{named}")).await, json!([]));
+    assert!(get(format!("{route}?season=2&episode=1")).await[0]["fileIndex"].is_null());
+}
+
 async fn fixture(router: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -284,4 +402,62 @@ async fn capibara_loads_only_public_chapter_metadata() {
     let out = s.catalog.export().unwrap();
     assert_eq!(out.items.len(), 1);
     assert_eq!(out.items[0].metadata["units"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn admin_import_catalog_merges_by_default_and_replaces_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = fixture(Router::new()).await;
+    let state = setup(&dir, addr, EXTERNAL);
+    let existing = serde_json::from_value(json!({
+        "syncId": uuid::Uuid::from_u128(10),
+        "mediaType": "book",
+        "subtype": "manga",
+        "name": "Serie Existente",
+        "sources": [{"uri": "manual-local"}],
+        "onlineProviders": {"jkanime": "serie-existente"}
+    }))
+    .unwrap();
+    state
+        .catalog
+        .import(&CatalogDocument::new(vec![existing]), false)
+        .unwrap();
+
+    let app = crate::router(state.clone());
+    let incoming_doc = json!({
+        "format": "universal-media-distribution.catalog",
+        "version": 1,
+        "exportedAt": "2026-11-28T00:00:00Z",
+        "sourceLabel": "UMD WebView Crawler",
+        "items": [
+            {
+                "syncId": uuid::Uuid::from_u128(20),
+                "mediaType": "book",
+                "subtype": "manga",
+                "name": "Serie WebView",
+                "description": "Extraída desde WebView",
+                "onlineProviders": {"zonatmo": "library/manga/20/serie-webview"}
+            }
+        ]
+    });
+
+    // Default merge preserves existing title and adds the new WebView title.
+    let (status, reply) = request(&app, "/import-catalog", true, "POST", incoming_doc.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["mode"], "merge");
+    assert_eq!(reply["imported"], 1);
+    assert_eq!(reply["totalTitles"], 2);
+
+    // Explicit replace=true replaces the catalog cleanly.
+    let (status, reply) = request(
+        &app,
+        "/import-catalog?replace=true",
+        true,
+        "POST",
+        incoming_doc,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["mode"], "replace");
+    assert_eq!(reply["totalTitles"], 1);
 }

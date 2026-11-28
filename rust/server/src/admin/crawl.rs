@@ -1,4 +1,7 @@
-use super::source::{Config, Failure, Preview, Source, PROVIDERS};
+use super::{
+    source::{Config, Failure, Preview, Source},
+    torrent_feed,
+};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
@@ -8,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::timeout;
-use umd_core::CatalogStore;
+use umd_core::{torrent_sources::{provider_id as torrent_provider_id, TorrentProvider}, CatalogStore};
 use uuid::Uuid;
 pub(super) type ErrBox = Box<dyn std::error::Error + Send + Sync>;
 type Res<T> = Result<T, ErrBox>;
@@ -31,6 +34,7 @@ pub(super) struct Inner {
     pub failed: AtomicU64,
     pub manual: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stopping: tokio::sync::watch::Sender<bool>,
+    torrent_permits: tokio::sync::Semaphore,
 }
 impl Admin {
     pub fn open(directory: impl AsRef<Path>) -> Res<Self> {
@@ -51,7 +55,7 @@ impl Admin {
    CREATE INDEX IF NOT EXISTS crawler_event_time ON events(time);
    CREATE TRIGGER IF NOT EXISTS prune_events AFTER INSERT ON events BEGIN DELETE FROM events WHERE id<=NEW.id-10000; END;")?;
         let tx = db.transaction()?;
-        for &(p, _) in PROVIDERS {
+        for (p, _) in config.providers() {
             tx.execute("INSERT OR IGNORE INTO providers(id) VALUES(?)", [p])?;
         }
         tx.commit()?;
@@ -64,6 +68,7 @@ impl Admin {
             failed: 0.into(),
             manual: Mutex::new(None),
             stopping: tokio::sync::watch::channel(false).0,
+            torrent_permits: tokio::sync::Semaphore::new(2),
         }));
         if let Some(_lock) = admin.lock()? {
             admin.recover()?;
@@ -75,6 +80,16 @@ impl Admin {
             .db
             .lock()
             .map_err(|_| "Crawler database unavailable".into())
+    }
+
+    pub(crate) fn torrent_feeds(&self) -> impl Iterator<Item = (TorrentProvider, String)> + '_ {
+        let config = &self.0.config;
+        config.providers()
+            .filter(|(id, _)| torrent_provider_id(id) && config.availability(id).is_none())
+            .map(|(id, name)| (
+                TorrentProvider { id: id.to_owned(), name: name.to_owned() },
+                torrent_feed::key(id, &config.bases[id]),
+            ))
     }
 
     async fn storage<T: Send + 'static>(
@@ -198,7 +213,7 @@ impl Admin {
         retry: bool,
     ) -> Res<String> {
         let mut workers = FuturesUnordered::new();
-        for &(id, _) in PROVIDERS {
+        for (id, _) in self.0.config.providers() {
             if only.as_deref().is_none_or(|o| o == id) && self.0.config.availability(id).is_none() {
                 workers.push(self.provider(catalog.clone(), id, run, retry));
             }
@@ -281,6 +296,10 @@ impl Admin {
             "UPDATE providers SET attempt=? WHERE id=?",
             params![now(), id],
         )?;
+        if torrent_provider_id(id) {
+            let _permit = self.0.torrent_permits.acquire().await?;
+            return self.crawl_torrent_feed(catalog, id, run, interval).await;
+        }
         let mut source = match Source::open(id, &self.0.config, interval).await {
             Ok(s) => s,
             Err(f) => return self.provider_error(id, run, "provider", &f),
@@ -518,5 +537,59 @@ impl Admin {
             "completed",
             "Finalizó el rastreo del proveedor.",
         )
+    }
+
+    async fn crawl_torrent_feed(&self, catalog: CatalogStore, id: &str, run: &str, interval: u32) -> Res<()> {
+        let base = &self.0.config.bases[id];
+        let key = torrent_feed::key(id, base);
+        let client = torrent_feed::client()?;
+        let mut cursor = {
+            let catalog = catalog.clone();
+            let key = key.clone();
+            tokio::task::spawn_blocking(move || catalog.torrent_feed_cursor(&key)).await??
+        };
+        let mut seen: std::collections::HashSet<_> = cursor.iter().cloned().collect();
+        let mut indexed = 0;
+        let mut skipped = 0;
+        let mut complete = false;
+        for page_number in 0..self.0.config.pages {
+            if page_number > 0 {
+                tokio::time::sleep(Duration::from_secs(interval.into())).await;
+            }
+            let page = match torrent_feed::read(&client, base, cursor.as_deref()).await {
+                Ok(page) => page,
+                Err(error) => return self.provider_error(id, run, "torrents", &error),
+            };
+            if let Some(next) = page.cursor {
+                if !seen.insert(next.clone()) {
+                    if !page.has_more && page.count == 0 && cursor.as_deref() == Some(&next) {
+                        complete = true;
+                        break;
+                    }
+                    return self.provider_error(id, run, "torrents", &Failure::new("repeated_cursor"));
+                }
+                let catalog = catalog.clone();
+                let key = key.clone();
+                let checkpoint = next.clone();
+                let previous = cursor.clone();
+                let Some(accepted) = tokio::task::spawn_blocking(move || {
+                    catalog.index_torrent_page(&key, previous.as_deref(), &checkpoint, &page.entries)
+                }).await?? else { return Ok(()); };
+                indexed += accepted;
+                skipped += page.count - accepted;
+                cursor = Some(next);
+            }
+            if !page.has_more {
+                complete = true;
+                break;
+            }
+        }
+        self.db()?.execute(
+            "UPDATE providers SET success=?1,updates=?1,discovery=coalesce(discovery,?1),complete=max(complete,?2),
+                 retry=NULL,kind=NULL,failures=0 WHERE id=?3",
+            params![now(), complete, id],
+        )?;
+        self.event(Some(id), run, "torrents", if skipped == 0 { "info" } else { "warning" }, "completed",
+            &format!("Fuentes procesadas: {indexed}. Registros descartados: {skipped}."))
     }
 }

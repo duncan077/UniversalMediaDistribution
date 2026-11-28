@@ -242,6 +242,13 @@ test("provider availability respects profile overrides and keeps priority when r
   assert.deepEqual(disabledProvidersForProfile("p1", storage), ["json-example"]);
   assert.deepEqual(disabledProvidersForProfile("p2", storage), ["jkanime"]);
   assert.deepEqual(preferredProvidersForProfile("p1", storage), ["jkanime"]);
+
+  setProfilePref(null, "provider-enabled-torrent-feed", "false", storage);
+  setProfilePref("p1", "provider-enabled-torrent-feed-archivo", "false", storage);
+  assert.equal(providerEnabled("p1", "torrent-feed-videos", storage), true);
+  assert.equal(providerEnabled("p2", "torrent-feed-archivo", storage), true);
+  assert.deepEqual(disabledProvidersForProfile(null, storage), ["jkanime", "torrent-feed"]);
+  assert.ok(disabledProvidersForProfile("p1", storage).includes("torrent-feed-archivo"));
 });
 
 test("locale.ts ui() guards prototype keys with Object.hasOwn and translates English strings", async () => {

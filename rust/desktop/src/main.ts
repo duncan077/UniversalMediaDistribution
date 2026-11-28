@@ -1277,6 +1277,7 @@ async function showDetails(initialItem: CatalogItem, unit?: ContentUnit, fromOnl
     {
       signal,
       serverId: remote?.id,
+      torrentServer: getProfilePref(activeProfileId(), "online-catalog") !== "off" ? remote?.server || serverAddress : undefined,
       view: entryView,
       scrollToHighlight: !sameDetail || newHighlight,
       onContinueReady: (cta) => {

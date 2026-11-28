@@ -11,6 +11,8 @@ mod cinema;
 pub use cinema::Cinema;
 mod framex;
 mod indexed;
+mod manual;
+pub use manual::ScrapedPage;
 use chrono::DateTime;
 use reqwest::{cookie::Jar, Client, Url};
 use serde::{Deserialize, Serialize};
@@ -85,7 +87,7 @@ pub type Result<T> = std::result::Result<T, Failure>;
 fn invalid() -> Failure {
     Failure::new("parse_or_storage_error")
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     pub external_id: String,
@@ -112,8 +114,31 @@ pub type PublicReader = std::sync::Arc<
         + Send
         + Sync,
 >;
+#[derive(Debug, Clone)]
+pub struct ExternalRequest {
+    pub url: Url,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub limit: usize,
+}
+#[derive(Debug)]
+pub struct ExternalPage {
+    pub bytes: Vec<u8>,
+    pub final_url: Url,
+    pub status: u16,
+    pub retry_after: Option<i64>,
+}
+pub type ExternalFetcher = std::sync::Arc<
+    dyn Fn(
+            ExternalRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ExternalPage>> + Send>>
+        + Send
+        + Sync,
+>;
 pub struct Provider {
     interactive: Option<PublicReader>,
+    external_fetcher: Option<ExternalFetcher>,
     site: Site,
     base: Url,
     client: Client,
@@ -141,9 +166,13 @@ impl Provider {
     pub fn set_public_reader(&mut self, reader: PublicReader) {
         self.interactive = Some(reader);
     }
+    pub fn set_external_fetcher(&mut self, fetcher: ExternalFetcher) {
+        self.external_fetcher = Some(fetcher);
+    }
     pub fn new(site: Site, base: Url, pinned_client: Client, interval: Duration) -> Self {
         Self {
             interactive: None,
+            external_fetcher: None,
             site,
             base,
             client: pinned_client,
@@ -269,6 +298,7 @@ impl Provider {
         Fut: std::future::Future<Output = Result<R>> + Send + 'static,
     {
         use futures_util::{stream, StreamExt, TryStreamExt};
+        let concurrency = if self.external_fetcher.is_some() { 1 } else { 3 };
         stream::iter(jobs)
             .map(|job| {
                 let mut connection = Self::new(
@@ -281,13 +311,40 @@ impl Provider {
                 connection.cookies = self.cookies.clone();
                 connection.batched = true;
                 connection.interactive = self.interactive.clone();
+                connection.external_fetcher = self.external_fetcher.clone();
                 connection.csrf = self.csrf.clone();
                 connection.api = self.api.clone();
                 request(connection, job)
             })
-            .buffered(3)
+            .buffered(concurrency)
             .try_collect()
             .await
+    }
+    async fn finalize_external(&self, page: ExternalPage, limit: usize) -> Result<(Vec<u8>, Url)> {
+        if page.status == 429 || (page.status == 503 && page.retry_after.is_some()) {
+            return self
+                .report_backoff(Err(Failure {
+                    kind: "throttled",
+                    status: Some(page.status),
+                    retry: page.retry_after.unwrap_or(3600).clamp(1, 86400),
+                }))
+                .await;
+        }
+        if !(200..300).contains(&page.status) {
+            return Err(Failure {
+                status: Some(page.status),
+                retry: 0,
+                kind: match page.status {
+                    404 | 410 => "not_found",
+                    401 | 403 => "challenge_or_access_denied",
+                    _ => "network",
+                },
+            });
+        }
+        if page.bytes.len() > limit {
+            return Err(invalid());
+        }
+        Ok((page.bytes, page.final_url))
     }
     async fn bytes_with_url(
         &mut self,
@@ -298,6 +355,18 @@ impl Provider {
         let url = self.base.join(route).map_err(|_| invalid())?;
         if url.origin() != self.base.origin() {
             return Err(invalid());
+        }
+        if let Some(fetcher) = self.external_fetcher.clone() {
+            self.wait_request().await?;
+            let page = fetcher(ExternalRequest {
+                url,
+                method: "GET".to_owned(),
+                headers: vec![("accept".to_owned(), accept.to_owned())],
+                body: None,
+                limit,
+            })
+            .await?;
+            return self.finalize_external(page, limit).await;
         }
         let mut current = url;
         let mut active_client = self.client.clone();
@@ -368,6 +437,34 @@ impl Provider {
         ))
     }
     async fn send_json(&mut self, req: reqwest::RequestBuilder, limit: usize) -> Result<Value> {
+        if let Some(fetcher) = self.external_fetcher.clone() {
+            let built = req
+                .header("accept", "application/json")
+                .build()
+                .map_err(|_| invalid())?;
+            let headers = built
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+                })
+                .collect();
+            let body = built
+                .body()
+                .and_then(|b| b.as_bytes())
+                .map(|bytes| bytes.to_vec());
+            let ext_req = ExternalRequest {
+                url: built.url().clone(),
+                method: built.method().as_str().to_owned(),
+                headers,
+                body,
+                limit,
+            };
+            self.wait_request().await?;
+            let page = fetcher(ext_req).await?;
+            let (bytes, _) = self.finalize_external(page, limit).await?;
+            return serde_json::from_slice(&bytes).map_err(|_| invalid());
+        }
         let is_get = req
             .try_clone()
             .and_then(|r| r.build().ok())

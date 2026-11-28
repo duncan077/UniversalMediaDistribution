@@ -4,6 +4,7 @@ import {ui, displayTitle} from "./locale";
 import {readerMotion} from "./reader-motion";
 import {followProvider} from "./provider-playback";
 import {activeProfileId, getProfilePref, invokeProfile, preferredProvidersForProfile, providerEnabled, windowProfile, writeProfilePref} from "./profile-context";
+import {disabledProvidersForProfile} from "./profile-prefs";
 import {invoke} from "./bridge";
 import {isHttpsUrl, mediaUrl, remoteUrl} from "./safety";
 import {Channel, convertFileSrc} from "@tauri-apps/api/core";
@@ -24,6 +25,7 @@ import {automaticSubtitle, manualSubtitle, preferredSubtitleLanguage, subtitleLa
 
 export interface Target { itemId: string; unitKind: string | null; displayNumber: string | null; seasonNumber: number | null }
 export interface OpenedMedia { streaming?:boolean; kind: "audio" | "video" | "pdf" | "images" | "epub"; paths: string[] }
+interface IndexedTorrent {infoHashV1: string; fileIndex: number | null; name: string; seeders: number | null}
 export interface Progress { position: number; positionKind: "page" | "seconds"; isCompleted: boolean; updatedAt?: string }
 interface ProgressRow extends Progress {
   content: { unitKind?: string | null; displayNumber?: string | null; seasonNumber?: number | null };
@@ -65,6 +67,7 @@ export interface ContentControlsOptions {
   view?: EntryListView;
   scrollToHighlight?: boolean;
   serverId?: string;
+  torrentServer?: string;
 }
 export interface EntryListView {
   season?: number | "all";
@@ -380,6 +383,9 @@ export function contentControls(
     (capibaraEnabled || [...READER_PROVIDERS].some(id => providerEnabled(profileId, id)));
   const canFindVideo = item.mediaType.toLowerCase() === "movie" && PROVIDERS.some(([id]) =>
     !READER_PROVIDERS.has(id) && providerEnabled(profileId, id));
+  const torrentServer = options.torrentServer && item.mediaType.toLowerCase() === "movie"
+    && getProfilePref(profileId, "torrent-private") !== "on"
+    ? options.torrentServer : undefined;
 
   // Header row (Avalonia-style: heading + count + order toggle + mark-all-seen + local file tools)
   const headerBar = node("div", undefined, "entries-header");
@@ -659,12 +665,14 @@ export function contentControls(
     if (fromDevice) return false;
     if ((television || preferred) && illustrated && entry.target.unitKind === "chapter") return false;
     // 4. Video provider -> trigger inline picker on card or scroll card into view
-    if (prov && !prov.reader || canFindChapter || canFindVideo) {
+    if (prov && !prov.reader || canFindChapter || canFindVideo || torrentServer) {
       const targetCard = listHost.querySelector<HTMLElement>(`[data-entry-index="${entry.index}"]`);
       if (targetCard) {
         targetCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
         const triggers = Array.from(targetCard.querySelectorAll<HTMLButtonElement>("[data-provider-trigger], [data-source-discovery]"));
-        const trigger = (preferred ? triggers.find(button => button.dataset.providerTrigger === preferred) : undefined) ?? triggers[0];
+        const torrent = targetCard.querySelector<HTMLButtonElement>("[data-torrent-lookup]");
+        const trigger = (preferred ? triggers.find(button => button.dataset.providerTrigger === preferred) : undefined)
+          ?? (preferred === "torrent-feed" ? torrent : undefined) ?? triggers[0] ?? torrent;
         trigger?.click();
         return !!trigger;
       }
@@ -724,6 +732,8 @@ export function contentControls(
       if (await openEntryQuick(entry) || !isAlive()) return;
       const optionsButton = listHost.querySelector<HTMLButtonElement>(`[data-entry-index="${entry.index}"] .entry-alternatives[aria-expanded='false']`);
       optionsButton?.click();
+      const torrentButton = listHost.querySelector<HTMLButtonElement>(`[data-entry-index="${entry.index}"] [data-torrent-lookup]`);
+      if (torrentButton) { torrentButton.click(); return; }
       report(ui("No se encontraron proveedores para esta unidad."), true);
     } catch (error) {
       if (isAlive()) report(String(error), true);
@@ -1087,6 +1097,95 @@ export function contentControls(
           if (isCurrent()) reportProvider(String(error), true);
         } finally {
           if (isCurrent()) delete card.dataset.providerBusy;
+        }
+      };
+      actions.append(find);
+    }
+
+    if (torrentServer && (entry.target.unitKind === "episode" || entry.target.unitKind === null && !hasUnits)) {
+      const find = node("button", ui("Buscar torrents"), "quiet-btn");
+      find.type = "button";
+      find.dataset.torrentLookup = "";
+      find.onclick = async () => {
+        const request = ++discovery;
+        const current = () => request === discovery && isAlive() && card.isConnected;
+        const header = node("div", undefined, "entry-servers-header");
+        const status = node("span", ui("Buscando torrents…"));
+        status.setAttribute("role", "status");
+        const close = node("button", ui("Cerrar"), "quiet-btn");
+        close.type = "button";
+        close.onclick = () => {
+          ++discovery;
+          serverTray.hidden = true;
+          serverTray.replaceChildren();
+          (actions.hidden ? selectEntry : find)?.focus({preventScroll: true});
+        };
+        const choices = node("div", undefined, "button-row");
+        header.append(status, close);
+        serverTray.replaceChildren(header, choices);
+        serverTray.hidden = false;
+        close.focus({preventScroll: true});
+        async function openTorrent(source: IndexedTorrent, index: number) {
+          if (!current()) return;
+          status.textContent = ui("Buscando metadatos…");
+          const id = await invoke<number | null>("add_download", {
+            magnet: `magnet:?xt=urn:btih:${source.infoHashV1}`, fileIndex: index,
+            profileId: (await windowProfile()).activeId,
+          });
+          if (id === null || !current()) return;
+          const media = await invoke<OpenedMedia>("stream_download", {id, index});
+          if (media.kind !== "video") throw new Error(ui("El archivo seleccionado no es un video."));
+          if (current()) {
+            status.textContent = "";
+            await play(entry, media.kind, media.paths.map(path => convertFileSrc(path, "umdstream")), reportProvider, false, undefined, makeChapterNav(entry, "torrent-feed"));
+          }
+        }
+        function button(label: string, action: () => Promise<void>) {
+          const choice = node("button", label, "quiet-btn");
+          choice.type = "button";
+          choice.onclick = async () => {
+            const controls = Array.from(choices.querySelectorAll("button"));
+            for (const control of controls) control.disabled = true;
+            try { await action(); }
+            catch (error) { if (current()) status.textContent = String(error); }
+            finally {
+              for (const control of controls) control.disabled = false;
+              if (current() && choice.isConnected && document.activeElement === document.body) {
+                choice.focus({preventScroll: true});
+              }
+            }
+          };
+          return choice;
+        }
+        try {
+          const sources = await invoke<IndexedTorrent[]>("catalog_torrent_sources", {
+            id: item.syncId, server: torrentServer, serverId: options.serverId,
+            season: entry.target.seasonNumber, episode: number, hideAdult: hideAdult(),
+            excludeProviders: disabledProvidersForProfile(activeProfileId()).filter(id => id === "torrent-feed" || id.startsWith("torrent-feed-")),
+          });
+          if (!current()) return;
+          status.textContent = sources.length ? ui("Elegí un torrent") : ui("No se encontraron torrents para esta unidad.");
+          const sourceButtons = sources.map(source => {
+            const label = source.name || source.infoHashV1.slice(0, 12);
+            return button(label, async () => {
+              if (source.fileIndex !== null) { await openTorrent(source, source.fileIndex); return; }
+              status.textContent = ui("Buscando metadatos…");
+              const files = await invoke<[number, string][]>("inspect_catalog_torrent", {hash: source.infoHashV1});
+              if (!current()) return;
+              status.textContent = files.length ? ui("Elegí el archivo de video") : ui("No hay archivos de video compatibles.");
+              const back = button(ui("Volver"), async () => {
+                choices.replaceChildren(...sourceButtons);
+                status.textContent = ui("Elegí un torrent");
+                sourceButtons[0]?.focus({preventScroll: true});
+              });
+              choices.replaceChildren(...files.map(([index, name]) => button(name, () => openTorrent(source, index))), back);
+              choices.querySelector("button")?.focus({preventScroll: true});
+            });
+          });
+          choices.replaceChildren(...sourceButtons);
+          sourceButtons[0]?.focus({preventScroll: true});
+        } catch (error) {
+          if (current()) status.textContent = String(error);
         }
       };
       actions.append(find);

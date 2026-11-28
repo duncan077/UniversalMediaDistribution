@@ -57,7 +57,7 @@ impl<'a> Node<'a> {
     }
 }
 
-fn slug(s: &str) -> bool {
+pub(super) fn slug(s: &str) -> bool {
     segment(s, 250)
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')

@@ -44,6 +44,16 @@
         <p class="muted">Los tiempos de espera por límites del proveedor se respetan incluso al reintentar. Solo puede haber una ejecución a la vez.</p>
         <p id="crawl-message" role="status" aria-live="polite"></p>
       </section>
+      <section class="panel">
+        <h2>Importar catálogo JSON</h2>
+        <p class="muted">Importá un archivo JSON exportado por el cliente extractor WebView (o por UMD). Por defecto combina y fusiona los títulos con el catálogo actual sin borrar otros proveedores ni fuentes manuales.</p>
+        <form id="import-form" class="actions">
+          <label>Archivo JSON <input id="import-file" type="file" accept=".json,application/json" required></label>
+          <label class="check"><input id="import-replace" type="checkbox"> Reemplazar catálogo completo</label>
+          <button id="import-submit" type="submit">Importar JSON</button>
+        </form>
+        <p id="import-message" role="status" aria-live="polite"></p>
+      </section>
       <section class="stats" aria-label="Resumen del servidor">
         <article class="panel"><h2>Títulos en catálogo</h2><p id="catalog-count" class="value">—</p><p id="catalog-date" class="muted">—</p></article>
         <article class="panel"><h2>Scraper</h2><p id="crawl-state" class="value">—</p><p id="crawl-date" class="muted">—</p></article>

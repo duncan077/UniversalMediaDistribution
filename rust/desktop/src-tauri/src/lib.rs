@@ -691,6 +691,82 @@ async fn import_remote_item(
     save_remote_title(store.inner().clone(), base, incoming, None).await
 }
 
+#[tauri::command]
+async fn catalog_torrent_sources(
+    store: State<'_, CatalogStore>,
+    id: Uuid,
+    server_id: Option<Uuid>,
+    server: String,
+    season: Option<u16>,
+    episode: Option<String>,
+    hide_adult: bool,
+    exclude_providers: Option<Vec<String>>,
+) -> CommandResult<Vec<umd_core::torrent_sources::TorrentSource>> {
+    use umd_core::torrent_sources::{canonical_hash, provider_id, TorrentSource, MAX_SOURCES, PROVIDER};
+    let reader = store.inner().clone();
+    let (base, remote_id) = work(move || {
+        let base = checked_catalog_base(&reader, Some(&server))?;
+        let bound = reader.remote_title_id(base.as_str(), id).map_err(|e| e.to_string())?;
+        Ok((base, bound.or(server_id)))
+    }).await?;
+    let Some(remote_id) = remote_id else { return Ok(Vec::new()); };
+    let season = season.map(|value| value.to_string());
+    let mut params = vec![("hideAdult", if hide_adult { "true" } else { "false" })];
+    params.extend(season.as_deref().map(|value| ("season", value)));
+    params.extend(episode.as_deref().map(|value| ("episode", value)));
+    let mut excluded = exclude_providers.unwrap_or_default();
+    excluded.retain(|id| provider_id(id));
+    excluded.sort_unstable();
+    excluded.dedup();
+    let exclude_query = excluded.join(",");
+    if !exclude_query.is_empty() {
+        params.push(("excludeProviders", &exclude_query));
+    }
+    let route = format!("api/v1/catalog/items/{remote_id}/torrent-sources");
+    let values: Vec<TorrentSource> = torrent_catalog_json(&base, &route, &params).await?.unwrap_or_default();
+    Ok(values.into_iter().take(MAX_SOURCES).filter_map(|mut source| {
+        source.info_hash_v1 = canonical_hash(&source.info_hash_v1)?;
+        if source.providers.is_empty() { source.providers.push(PROVIDER.into()); }
+        source.providers.retain(|id| provider_id(id) && excluded.binary_search(id).is_err());
+        (!source.providers.is_empty() && source.name.len() <= 256 && !source.name.chars().any(char::is_control)).then_some(source)
+    }).collect())
+}
+
+#[tauri::command]
+async fn catalog_torrent_providers(store: State<'_, CatalogStore>) -> CommandResult<Vec<umd_core::torrent_sources::TorrentProvider>> {
+    use umd_core::torrent_sources::{provider_id, provider_name, TorrentProvider, TorrentSource, MAX_PROVIDERS, PROVIDER};
+    let reader = store.inner().clone();
+    let base = work(move || {
+        reader.setting("server_url").map_err(|error| error.to_string())?
+            .map(|address| server_base(&address)).transpose()
+    }).await?;
+    let Some(base) = base else { return Ok(Vec::new()); };
+    let configured: Option<Vec<TorrentProvider>> = torrent_catalog_json(&base, "api/v1/catalog/torrent-providers", &[]).await?;
+    let Some(providers) = configured else {
+        let route = format!("api/v1/catalog/items/{}/torrent-sources", Uuid::nil());
+        let legacy: Option<Vec<TorrentSource>> = torrent_catalog_json(&base, &route, &[]).await?;
+        return Ok(legacy.map(|_| vec![TorrentProvider { id: PROVIDER.into(), name: "Torrents del servidor".into() }]).unwrap_or_default());
+    };
+    let mut seen = std::collections::HashSet::new();
+    Ok(providers.into_iter().take(MAX_PROVIDERS).filter(|provider| {
+        provider_id(&provider.id) && provider_name(&provider.name) && seen.insert(provider.id.clone())
+    }).collect())
+}
+
+async fn torrent_catalog_json<T: serde::de::DeserializeOwned>(
+    base: &reqwest::Url, route: &str, params: &[(&str, &str)],
+) -> CommandResult<Option<T>> {
+    let response = catalog_response(base, route, params).await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+    let mut response = response.error_for_status().map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > (64 << 10) - body.len() { return Err("La lista de torrents supera el límite permitido.".into()); }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map(Some).map_err(|_| "El servidor devolvió datos BitTorrent inválidos.".into())
+}
+
 async fn check_catalog_address(address: &str) -> CommandResult<reqwest::Url> {
     let base = server_base(address)?;
     let response = catalog_response(
@@ -938,6 +1014,7 @@ pub fn run() {
             home_recent,
             shelf_units,
             downloads::add_download,
+            downloads::inspect_catalog_torrent,
             downloads::list_downloads,
             downloads::pause_download,
             downloads::delete_download,
@@ -961,6 +1038,8 @@ pub fn run() {
             server_url,
             search_remote_catalog,
             import_remote_item,
+            catalog_torrent_sources,
+            catalog_torrent_providers,
             #[cfg(any(windows, target_os = "linux", target_os = "android"))]
             updates::check_update,
             #[cfg(any(windows, target_os = "linux", target_os = "android"))]

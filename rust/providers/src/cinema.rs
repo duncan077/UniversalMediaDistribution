@@ -61,15 +61,15 @@ fn tidy(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-struct Link {
-    url: Url,
-    label: String,
-    text: String,
-    artwork: Option<String>,
-    year: Option<u16>,
+pub(super) struct Link {
+    pub(super) url: Url,
+    pub(super) label: String,
+    pub(super) text: String,
+    pub(super) artwork: Option<String>,
+    pub(super) year: Option<u16>,
 }
 
-fn links(root: &Url, doc: &Document) -> Vec<Link> {
+pub(super) fn links(root: &Url, doc: &Document) -> Vec<Link> {
     doc.select("a[href]")
         .iter()
         .filter_map(|a| {
@@ -133,7 +133,7 @@ fn links(root: &Url, doc: &Document) -> Vec<Link> {
         .collect()
 }
 
-fn kind(route: &str) -> Option<&'static str> {
+pub(super) fn kind(route: &str) -> Option<&'static str> {
     let mut parts = route.trim_matches('/').split('/');
     let prefix = parts.next()?;
     let slug = parts.next()?;
@@ -156,7 +156,7 @@ pub(super) fn clean_card_title(raw: &str) -> String {
     CARD_PREFIX.replace(raw.trim(), "").trim().to_string()
 }
 
-fn cards(links: &[Link], site: Cinema) -> Vec<Entry> {
+pub(super) fn cards(links: &[Link], site: Cinema) -> Vec<Entry> {
     dedup(links.iter().filter_map(|l| {
         let path = l.url.path().trim_start_matches('/');
         let sub = kind(path)?;

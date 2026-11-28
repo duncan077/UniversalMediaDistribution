@@ -58,7 +58,7 @@ fn jk_episode_thumb(base: &Url, raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn card(base: &Url, row: &Value) -> Option<Entry> {
+pub(super) fn card(base: &Url, row: &Value) -> Option<Entry> {
     let slug = row["slug"].as_str()?.trim_matches('/');
     if !segment(slug, 300) {
         return None;
@@ -87,7 +87,7 @@ fn card(base: &Url, row: &Value) -> Option<Entry> {
     })
 }
 
-fn links(base: &Url, doc: &Document, updates: bool) -> Vec<Entry> {
+pub(super) fn links(base: &Url, doc: &Document, updates: bool) -> Vec<Entry> {
     dedup(doc.select("a[href]").iter().filter_map(|a| {
         let url = base.join(&a.attr("href")?).ok()?;
         if url.origin() != base.origin() {

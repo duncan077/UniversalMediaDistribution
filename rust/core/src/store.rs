@@ -206,6 +206,7 @@ impl CatalogStore {
         )?;
         crate::user_state::initialize(&tx)?;
         crate::scraped::initialize(&tx)?;
+        crate::torrent_sources::initialize(&tx)?;
         tx.commit()?;
         Ok(Self(
             Arc::new(Mutex::new(connection)),

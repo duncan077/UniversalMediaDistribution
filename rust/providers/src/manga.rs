@@ -74,7 +74,7 @@ impl Manga {
             Self::Uchuujin => "https://uchuujinmangas.com/",
         }
     }
-    fn id(self, path: &str) -> Option<&str> {
+    pub(super) fn id(self, path: &str) -> Option<&str> {
         let id = path.trim_matches('/').strip_prefix(if self == Self::Zona {
             "library/"
         } else {
@@ -114,7 +114,7 @@ impl Manga {
         }
     }
 
-    fn entry(self, id: &str, title: &str, thumb: Option<String>, label: Option<&str>) -> Entry {
+    pub(super) fn entry(self, id: &str, title: &str, thumb: Option<String>, label: Option<&str>) -> Entry {
         let label = preferred_type_label(label, self.type_label(id));
         let subtype = label.and_then(umd_core::provider_book_subtype);
         Entry {
@@ -128,7 +128,7 @@ impl Manga {
             }),
         }
     }
-    fn titles(self, base: &Url, doc: &Document) -> Vec<Entry> {
+    pub(super) fn titles(self, base: &Url, doc: &Document) -> Vec<Entry> {
         if self == Self::Leer {
             let cards = dedup(doc.select("article.lc-card").iter().filter_map(|card| {
                 let title = card.select("a.lc-card-name[href]").first();

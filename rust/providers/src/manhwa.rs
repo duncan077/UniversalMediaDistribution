@@ -43,7 +43,7 @@ mod tests {
     }
 }
 
-fn identifier(s: &str) -> bool {
+pub(super) fn identifier(s: &str) -> bool {
     s.len() <= 500
         && s.chars().next().is_some_and(char::is_alphanumeric)
         && s.chars()

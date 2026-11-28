@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UMD · Extractor de catálogo por WebView</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">Universal Media Distribution</p>
+      <h1>Extractor de catálogo por WebView</h1>
+    </div>
+    <div class="topbar-actions">
+      <span id="run-badge" class="badge">En reposo</span>
+      <button id="btn-start" type="button" class="primary">▶ Extraer habilitados</button>
+      <button id="btn-stop" type="button" class="danger" disabled>■ Detener</button>
+      <button id="btn-export" type="button">⬇ Exportar JSON para Admin</button>
+    </div>
+  </header>
+
+  <main>
+    <p id="error-banner" class="banner error" role="alert" hidden></p>
+    <p id="status-banner" class="banner info" role="status" aria-live="polite" hidden></p>
+
+    <section class="stats" aria-label="Resumen local">
+      <article class="panel">
+        <h2>Títulos en catálogo local</h2>
+        <p id="stat-titles" class="value">0</p>
+        <p id="stat-revision" class="muted">Revisión 0</p>
+      </article>
+      <article class="panel">
+        <h2>Habilitados para WebView</h2>
+        <p id="stat-enabled" class="value">0</p>
+        <p class="muted">Solo se extraen los marcados (1 por 1, en serie)</p>
+      </article>
+      <article class="panel">
+        <h2>Pendientes / fallidos</h2>
+        <p id="stat-pending" class="value">0 / 0</p>
+        <p id="stat-run-counts" class="muted">Última pasada: 0 actualizados · 0 fallos</p>
+      </article>
+      <article class="panel">
+        <h2>Ventana WebView</h2>
+        <p id="stat-webview" class="value small">Cerrada</p>
+        <p id="stat-webview-url" class="muted url-line" hidden></p>
+        <label class="check webview-opt"><input id="opt-auto-manual" type="checkbox" checked> Extraer al cambiar de página</label>
+        <div class="mini-actions">
+          <button id="btn-scrape-page" type="button" class="small" disabled>Extraer página actual</button>
+          <button id="btn-close-webview" type="button" class="secondary small" disabled>Cerrar</button>
+        </div>
+      </article>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <div>
+          <h2>Proveedores (extracción secuencial por WebView)</h2>
+          <p class="muted">Todos los proveedores empiezan deshabilitados. Activá únicamente los que quieras extraer por WebView. Podés abrir su WebView visible antes o durante el proceso si el sitio requiere interacción.</p>
+        </div>
+        <div class="toolbar-controls">
+          <label class="check"><input id="opt-retry" type="checkbox"> Reintentar fallos pendientes</label>
+          <label class="check"><input id="opt-pretty" type="checkbox"> JSON formateado</label>
+          <button id="btn-clear" type="button" class="secondary">Vaciar catálogo local</button>
+        </div>
+      </div>
+
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Usar WebView</th>
+              <th>Proveedor</th>
+              <th>Estado</th>
+              <th>Descubiertos / cargados</th>
+              <th>Pendientes / fallidos</th>
+              <th>Intervalo (s)</th>
+              <th>Páginas</th>
+              <th>Acciones</th>
+            </tr>
+          </thead>
+          <tbody id="providers-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <h2>Actividad reciente</h2>
+        <p id="data-dir" class="muted"></p>
+      </div>
+      <p id="no-events" class="muted" hidden>Todavía no hay actividad registrada.</p>
+      <div class="table-scroll">
+        <table class="logs">
+          <thead>
+            <tr>
+              <th>Fecha</th>
+              <th>Nivel</th>
+              <th>Proveedor</th>
+              <th>Etapa</th>
+              <th>Resultado</th>
+              <th>Detalle</th>
+            </tr>
+          </thead>
+          <tbody id="events-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

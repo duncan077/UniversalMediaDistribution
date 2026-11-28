@@ -61,6 +61,8 @@ pub fn router_with_thumbnails(state: ServerState, thumbnails: Option<ThumbnailCa
         .route("/api/v1/catalog/metadata", get(metadata))
         .route("/api/v1/catalog/items", get(items))
         .route("/api/v1/catalog/items/{id}", get(item))
+        .route("/api/v1/catalog/items/{id}/torrent-sources", get(torrent_sources))
+        .route("/api/v1/catalog/torrent-providers", get(torrent_providers))
         .route("/api/v1/catalog/search", get(search))
         .route("/api/v1/catalog/recent", get(recent))
         // Compress catalog JSON. Images and release packages are already
@@ -345,6 +347,45 @@ async fn item(
         Ok(limits::json_bytes(document))
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TorrentQuery {
+    season: Option<u16>,
+    episode: Option<String>,
+    hide_adult: Option<bool>,
+    exclude_providers: Option<String>,
+}
+
+async fn torrent_providers(State(state): State<ServerState>) -> impl IntoResponse {
+    let providers: Vec<_> = state.admin.torrent_feeds().map(|(provider, _)| provider).collect();
+    ([("cache-control", "no-store")], Json(providers))
+}
+
+async fn torrent_sources(
+    State(state): State<ServerState>,
+    Extension(work): Extension<CatalogWork>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<TorrentQuery>,
+) -> ApiResult {
+    let excluded = query.exclude_providers.as_deref().unwrap_or_default();
+    if excluded.len() > 4096 {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "Demasiados filtros de proveedores.".into()));
+    }
+    let excluded: std::collections::HashSet<_> = excluded.split(',').collect();
+    let feeds: BTreeMap<_, _> = state.admin.torrent_feeds()
+        .filter(|(provider, _)| !excluded.contains(provider.id.as_str()))
+        .map(|(provider, key)| (key, provider.id)).collect();
+    let sources = if !feeds.is_empty() {
+        let catalog = work.reader(&state.catalog);
+        work.run(move || Ok(catalog.torrent_sources(
+            &feeds, id, query.season, query.episode.as_deref(), query.hide_adult.unwrap_or(true),
+        )?)).await?
+    } else {
+        Vec::new()
+    };
+    Ok(([("cache-control", "no-store")], Json(sources)).into_response())
 }
 
 #[derive(Clone)]

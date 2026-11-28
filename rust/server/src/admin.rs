@@ -1,5 +1,6 @@
 mod crawl;
 mod source;
+mod torrent_feed;
 use crate::{authorize_publication, ApiError, ApiResult, ServerState};
 use axum::{
     extract::{Query, Request, State},
@@ -14,6 +15,7 @@ use crawl::{date, now, ErrBox};
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(test)]
 use source::PROVIDERS;
 use std::sync::atomic::Ordering;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
@@ -39,6 +41,7 @@ pub(crate) fn routes(state: &ServerState) -> Router<ServerState> {
         .route("/logs", get(logs))
         .route("/crawl", post(start))
         .route("/provider-interval", put(interval))
+        .route("/import-catalog", post(import_catalog))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     Router::new()
         .nest("/api/v1/admin/diagnostics", api)
@@ -119,7 +122,7 @@ fn snapshot(s: &ServerState) -> Result<Value, ErrBox> {
         let db = a.db()?;
         let mut providers = Vec::new();
         let mut stmt=db.prepare("SELECT p.interval,p.complete,p.discovery,p.updates,p.attempt,p.success,p.failures,p.kind,p.retry,(SELECT COUNT(*) FROM titles WHERE provider=p.id),(SELECT COUNT(*) FROM titles WHERE provider=p.id AND success IS NOT NULL),(SELECT COUNT(*) FROM titles WHERE provider=p.id AND due<=?2),(SELECT COUNT(*) FROM titles WHERE provider=p.id AND failures>0) FROM providers p WHERE id=?1")?;
-        for &(id, name) in PROVIDERS {
+        for (id, name) in a.0.config.providers() {
             let provider = stmt.query_row(params![id, now()], |row| {
                 let complete = row.get::<_, bool>(1)?;
                 let attempt = row.get::<_, Option<i64>>(4)?;
@@ -222,6 +225,95 @@ async fn interval(State(s): State<ServerState>, Json(input): Json<Interval>) -> 
     Ok(Json(json!({"providerId":input.provider_id,"intervalSeconds":input.interval_seconds,"message":"Guardado para el próximo rastreo."})).into_response())
 }
 #[derive(Deserialize)]
+struct ImportQuery {
+    #[serde(default)]
+    replace: bool,
+}
+async fn import_catalog(
+    State(s): State<ServerState>,
+    Query(query): Query<ImportQuery>,
+    request: Request,
+) -> ApiResult {
+    let limit = s.accounts.limits.json;
+    let body = axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "El archivo JSON supera el límite máximo permitido por el servidor.".into(),
+            )
+        })?;
+    let replace = query.replace;
+    let state = s.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let document = umd_core::CatalogDocument::parse_with_limit(&body, limit)
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+        drop(body);
+        let imported = document.items.len();
+        let updated = if replace {
+            state.catalog.publish(&document).map_err(internal)?;
+            imported
+        } else {
+            let mut changed = 0usize;
+            for item in document.items {
+                if item.deleted {
+                    continue;
+                }
+                let binding = item
+                    .metadata
+                    .get("onlineProviders")
+                    .and_then(Value::as_object)
+                    .and_then(|map| {
+                        map.iter()
+                            .find_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                    });
+                if let Some((provider, external)) = binding {
+                    if state
+                        .catalog
+                        .merge_scraped(&provider, &external, item)
+                        .map_err(internal)?
+                    {
+                        changed += 1;
+                    }
+                } else {
+                    changed += state
+                        .catalog
+                        .import(&umd_core::CatalogDocument::new(vec![item]), false)
+                        .map_err(internal)?;
+                }
+            }
+            changed
+        };
+        let (total_titles, revision, updated_at) =
+            state.catalog.crawl_summary().map_err(internal)?;
+        let mode = if replace { "replace" } else { "merge" };
+        let message = if replace {
+            format!(
+                "Catálogo reemplazado con {imported} títulos (revisión {revision}, total {total_titles})."
+            )
+        } else {
+            format!(
+                "Importados {imported} títulos ({updated} nuevos o actualizados; total {total_titles} en catálogo)."
+            )
+        };
+        let _ = state
+            .admin
+            .server_event("import", "info", "updated", &message, None);
+        Ok(json!({
+            "imported": imported,
+            "updated": updated,
+            "totalTitles": total_titles,
+            "revision": revision,
+            "updatedAt": updated_at,
+            "mode": mode,
+            "message": message
+        }))
+    })
+    .await
+    .map_err(internal)??;
+    Ok(Json(result).into_response())
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Crawl {
     provider_id: Option<String>,
@@ -230,7 +322,7 @@ struct Crawl {
 }
 async fn start(State(s): State<ServerState>, Json(input): Json<Crawl>) -> ApiResult {
     if let Some(id) = input.provider_id.as_deref() {
-        if !PROVIDERS.iter().any(|(p, _)| p == &id) || s.admin.0.config.availability(id).is_some() {
+        if !s.admin.0.config.providers().any(|(known, _)| known == id) || s.admin.0.config.availability(id).is_some() {
             return Err(bad("Proveedor desconocido o sin configurar."));
         }
     }
