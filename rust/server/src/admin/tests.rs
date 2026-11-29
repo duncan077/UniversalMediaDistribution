@@ -13,6 +13,21 @@ const TOKEN: &str = "administrative-test-token-32-bytes";
 const EXTERNAL: &str = "umd-json-api";
 
 #[tokio::test]
+async fn admin_omits_the_generic_torrent_feed_when_it_has_no_url() {
+    use umd_core::torrent_sources::PROVIDER;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = setup(&dir, "127.0.0.1:12345".parse().unwrap(), EXTERNAL);
+    let mut config = state.admin.0.config.clone();
+    config.bases.remove(PROVIDER);
+    state.admin = Admin::configured(dir.path(), config).unwrap();
+    let (status, diagnostics) = request(&crate::router(state), "", true, "GET", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let providers = diagnostics["providers"].as_array().unwrap();
+    assert!(providers.iter().any(|entry| entry["id"] == EXTERNAL));
+    assert!(!providers.iter().any(|entry| entry["id"] == PROVIDER));
+}
+
+#[tokio::test]
 async fn torrent_feeds_resume_filter_and_deduplicate_the_requested_episode() {
     use std::sync::Mutex;
     use umd_core::torrent_sources::PROVIDER;
@@ -436,7 +451,10 @@ async fn admin_import_catalog_merges_by_default_and_replaces_when_requested() {
                 "subtype": "manga",
                 "name": "Serie WebView",
                 "description": "Extraída desde WebView",
-                "onlineProviders": {"zonatmo": "library/manga/20/serie-webview"}
+                "onlineProviders": {
+                    "zonatmo": "library/manga/20/serie-webview",
+                    "leercapitulo": "serie-webview"
+                }
             }
         ]
     });
@@ -447,6 +465,27 @@ async fn admin_import_catalog_merges_by_default_and_replaces_when_requested() {
     assert_eq!(reply["mode"], "merge");
     assert_eq!(reply["imported"], 1);
     assert_eq!(reply["totalTitles"], 2);
+
+    state.admin.db().unwrap().execute(
+        "INSERT INTO titles(provider,external,preview) VALUES
+            ('zonatmo','library/manga/20/serie-webview','{}'),
+            ('zonatmo','library/manga/21/pendiente','{}')",
+        [],
+    ).unwrap();
+    let assert_provider_counts = |diagnostics: Value| {
+        let rows = diagnostics["providers"].as_array().unwrap();
+        let zone = rows.iter().find(|row| row["id"] == "zonatmo").unwrap();
+        assert_eq!(zone["discovered"], 2);
+        assert_eq!(zone["loaded"], 1);
+        let reader = rows.iter().find(|row| row["id"] == "leercapitulo").unwrap();
+        assert_eq!(reader["discovered"], 1);
+        assert_eq!(reader["loaded"], 1);
+    };
+    let (status, diagnostics) = request(&app, "", true, "GET", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_provider_counts(diagnostics);
+    let bindings = state.catalog.item_bindings(uuid::Uuid::from_u128(20)).unwrap();
+    assert_eq!(bindings.len(), 2);
 
     // Explicit replace=true replaces the catalog cleanly.
     let (status, reply) = request(
@@ -460,4 +499,7 @@ async fn admin_import_catalog_merges_by_default_and_replaces_when_requested() {
     assert_eq!(status, 200);
     assert_eq!(reply["mode"], "replace");
     assert_eq!(reply["totalTitles"], 1);
+    let (status, diagnostics) = request(&app, "", true, "GET", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_provider_counts(diagnostics);
 }

@@ -170,7 +170,7 @@ async fn crawler_export_json(
         chrono::Local::now().format("%Y%m%d-%H%M")
     );
     tokio::task::spawn_blocking(move || {
-        let mut doc = catalog.export().map_err(|e| e.to_string())?;
+        let mut doc = catalog.export_with_provider_bindings().map_err(|e| e.to_string())?;
         doc.source_label = Some("UMD WebView Crawler".into());
         let items = doc.items.len();
         if items == 0 {

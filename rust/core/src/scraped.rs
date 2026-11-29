@@ -1,7 +1,10 @@
 use crate::{CatalogDocument, CatalogItem, CatalogStore, Error, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+};
 use uuid::Uuid;
 
 // Only portable metadata crosses the crawler boundary. In particular, preserve existing
@@ -328,11 +331,97 @@ impl CatalogStore {
         let db = self.0.lock().map_err(|_| Error::Lock)?;
         Ok(db.query_row("SELECT (SELECT COUNT(*) FROM rust_catalog),revision,updated_at FROM rust_state WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
     }
+    pub fn crawl_provider_counts(
+        &self,
+        crawler_database: &Path,
+    ) -> Result<BTreeMap<String, (i64, i64)>> {
+        let path = crawler_database
+            .canonicalize()
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let mut uri = url::Url::from_file_path(path)
+            .map_err(|_| Error::Invalid("Ruta de la base del rastreador inválida.".into()))?;
+        uri.query_pairs_mut().append_pair("mode", "ro");
+        let db = self.0.lock().map_err(|_| Error::Lock)?;
+        db.execute("ATTACH DATABASE ?1 AS crawl_progress", [uri.as_str()])?;
+        let counts = (|| -> Result<BTreeMap<String, (i64, i64)>> {
+            let mut statement = db.prepare(
+                "SELECT provider, count(*), sum(loaded) FROM (
+                   SELECT provider, 1 AS loaded FROM rust_crawl_bindings
+                   UNION ALL
+                   SELECT title.provider, 0 FROM crawl_progress.titles title
+                   WHERE NOT EXISTS (SELECT 1 FROM rust_crawl_bindings b
+                       WHERE b.provider=title.provider AND b.external=title.external)
+                 ) GROUP BY provider",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })();
+        let detached = db.execute_batch("DETACH DATABASE crawl_progress");
+        let counts = counts?;
+        detached?;
+        Ok(counts)
+    }
+
+    /// Export portable titles together with the provider references kept in the local index.
+    pub fn export_with_provider_bindings(&self) -> Result<CatalogDocument> {
+        let db = self.0.lock().map_err(|_| Error::Lock)?;
+        let snapshot = db.unchecked_transaction()?;
+        let mut document = Self::export_from(&snapshot)?;
+        let positions: HashMap<_, _> = document
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| item.sync_id.map(|id| (id, index)))
+            .collect();
+        let mut statement = snapshot.prepare(
+            "SELECT item_id, provider, external FROM rust_crawl_bindings ORDER BY item_id, provider, external",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let Some(&index) = Uuid::parse_str(&id)
+                .ok()
+                .as_ref()
+                .and_then(|id| positions.get(id))
+            else {
+                continue;
+            };
+            let provider: String = row.get(1)?;
+            let external: String = row.get(2)?;
+            if !provider_reference(&external) {
+                continue;
+            }
+            let links = document.items[index]
+                .metadata
+                .entry("onlineProviders".into())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !links.is_object() {
+                *links = Value::Object(Map::new());
+            }
+            if let Some(links) = links.as_object_mut() {
+                let reference = links.entry(provider).or_insert(Value::Null);
+                if !reference.as_str().is_some_and(provider_reference) {
+                    *reference = Value::String(external);
+                }
+            }
+        }
+        Ok(document)
+    }
+
     pub fn merge_scraped(
         &self,
         provider: &str,
         external: &str,
         incoming: CatalogItem,
+    ) -> Result<bool> {
+        self.merge_scraped_with_bindings(provider, external, incoming, &[])
+    }
+    pub fn merge_scraped_with_bindings(
+        &self,
+        provider: &str,
+        external: &str,
+        incoming: CatalogItem,
+        additional: &[(String, String)],
     ) -> Result<bool> {
         if incoming.deleted {
             return Ok(false);
@@ -353,7 +442,7 @@ impl CatalogStore {
         for value in incoming.metadata.values_mut() {
             without_artwork(value);
         }
-        self.store_provider_title(provider, external, incoming, false, None)
+        self.store_provider_title(provider, external, incoming, false, None, additional)
             .map(|(_, changed)| changed)
     }
     pub fn add_provider_title(
@@ -365,7 +454,7 @@ impl CatalogStore {
         if incoming.deleted {
             return Err(Error::Invalid("Título eliminado".into()));
         }
-        self.store_provider_title(provider, external, incoming, true, None)
+        self.store_provider_title(provider, external, incoming, true, None, &[])
             .map(|(item, _)| item)
     }
     pub fn merge_provider_update(
@@ -377,7 +466,7 @@ impl CatalogStore {
         if item.deleted {
             return Ok(false);
         }
-        self.store_provider_title(provider, external, item, true, None)
+        self.store_provider_title(provider, external, item, true, None, &[])
             .map(|(_, changed)| changed)
     }
     pub fn link_provider_edition(
@@ -388,7 +477,7 @@ impl CatalogStore {
         external: &str,
         item: CatalogItem,
     ) -> Result<()> {
-        self.store_provider_title(provider, external, item, true, Some((id, key)))
+        self.store_provider_title(provider, external, item, true, Some((id, key)), &[])
             .map(|_| ())
     }
     pub fn item_bindings(&self, id: Uuid) -> Result<Vec<(String, String)>> {
@@ -554,6 +643,7 @@ impl CatalogStore {
         incoming: CatalogItem,
         linked: bool,
         target: Option<(Uuid, &str)>,
+        additional: &[(String, String)],
     ) -> Result<(CatalogItem, bool)> {
         let mut item = catalog_metadata_only(incoming);
         if linked {
@@ -695,6 +785,12 @@ impl CatalogStore {
             Self::import_into(&tx, &CatalogDocument::new(vec![item.clone()]), false)?;
         }
         tx.execute("INSERT INTO rust_crawl_bindings VALUES(?1,?2,?3) ON CONFLICT(provider,external) DO UPDATE SET item_id=excluded.item_id",params![provider,external,id.to_string()])?;
+        for (provider, external) in additional {
+            tx.execute(
+                "INSERT INTO rust_crawl_bindings VALUES(?1,?2,?3) ON CONFLICT(provider,external) DO NOTHING",
+                params![provider, external, id.to_string()],
+            )?;
+        }
         tx.commit()?;
         Ok((item, changed))
     }

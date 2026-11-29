@@ -309,7 +309,7 @@ function filters() {
   return {
     genre: value("genre"),
     category: value("category"),
-    provider: value("distributor"),
+    sourceProvider: value("catalog-provider"),
     status: value("publication"),
     subtypeGroup: value("subtype-group"),
     year,
@@ -675,8 +675,10 @@ function resetOnline() {
 
 function refreshOnline(append: boolean, retry: boolean): Promise<boolean> | boolean {
   const recent = home() && shelfMode;
+  const current = filters();
   const key = serverAddress && getProfilePref(activeProfileId(), "online-catalog") !== "off" && !favoritesOnly && !listFilter.value
-    ? JSON.stringify([serverAddress, search.value.trim(), media.value, filters(), hideAdult(), recent])
+    && !current.sourceProvider?.startsWith("json-")
+    ? JSON.stringify([serverAddress, search.value.trim(), media.value, current, hideAdult(), recent])
     : "";
   if (key !== onlineKey) {
     resetOnline();
@@ -697,7 +699,7 @@ function refreshOnline(append: boolean, retry: boolean): Promise<boolean> | bool
   onlineTask = (async () => {
     try {
       const page = await invoke<OnlinePage>("browse_online_catalog", {
-        query: {...filters(), q:search.value.trim(), mediaType:media.value || null, cursor:onlineNext},
+        query: {...current, q:search.value.trim(), mediaType:media.value || null, cursor:onlineNext},
         recent, hideAdult:hideAdult(),
       });
       if (seq !== onlineSequence) return false;
@@ -752,7 +754,7 @@ async function openOnline(summary: CatalogItem) {
 }
 
 interface ProviderFilterHit { item: CatalogItem; entry: unknown | null }
-type ProviderFilterQuery = ReturnType<typeof filters> & { q: string; mediaType: string | null; cursor?: string | null };
+type ProviderFilterQuery = Omit<ReturnType<typeof filters>, "sourceProvider"> & { q: string; mediaType: string | null; cursor?: string | null };
 const filteredShelf = element("filtered-provider-shelf");
 const filteredCards = element("filtered-provider-cards");
 const filteredStatus = element("filtered-provider-status");
@@ -766,10 +768,11 @@ const filteredGrid = android ? virtualCatalog<{ key: string; hit: ProviderFilter
   row => row.key, row => titleCard(row.hit.item, () => void openFilteredHit(row.hit, row.site), false)) : null;
 
 function refreshFilteredProviders() {
-  const current = filters();
+  const {sourceProvider, ...current} = filters();
   const sites = [...element<HTMLSelectElement>("provider-site").options]
     .map(option => option.value)
-    .filter(site => site && !["all", "local", "server", "capibaratraductor"].includes(site)
+    .filter(site => site && (!sourceProvider || site === sourceProvider)
+      && !["all", "local", "server", "capibaratraductor"].includes(site)
       && providerEnabled(activeProfileId(), site));
   const query = {...current, q: search.value.trim(), mediaType: media.value || null};
   const allowed = !onlineReady && (current.genre || current.year) && !favoritesOnly && !listFilter.value;
@@ -1639,7 +1642,7 @@ element("filters-toggle").onclick = () => {
   if (!element("advanced").hidden) {
     media.focus();
     void invoke<Record<string,string[]>>("filter_choices").then(choices => {
-      for (const id of ["category","year","distributor"]) element(id+"-choices").replaceChildren(...choices[id].map(v => new Option(v,v)));
+      for (const id of ["category","year"]) element(id+"-choices").replaceChildren(...choices[id].map(v => new Option(v,v)));
     }).catch(e => status(String(e),true));
   }
 };

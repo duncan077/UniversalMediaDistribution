@@ -111,7 +111,9 @@ async fn diagnostics(State(s): State<ServerState>) -> ApiResult {
 }
 fn snapshot(s: &ServerState) -> Result<Value, ErrBox> {
     let a = &s.admin;
-    let (titles, revision, updated) = s.catalog.crawl_summary()?;
+    let catalog = s.catalog.readers(1)?.get();
+    let (titles, revision, updated) = catalog.crawl_summary()?;
+    let counts = catalog.crawl_provider_counts(&a.0.directory.join("crawler.db"))?;
     let (providers, runs, running) = {
         let lock = a.lock()?;
         if lock.is_some() {
@@ -121,14 +123,15 @@ fn snapshot(s: &ServerState) -> Result<Value, ErrBox> {
         drop(lock);
         let db = a.db()?;
         let mut providers = Vec::new();
-        let mut stmt=db.prepare("SELECT p.interval,p.complete,p.discovery,p.updates,p.attempt,p.success,p.failures,p.kind,p.retry,(SELECT COUNT(*) FROM titles WHERE provider=p.id),(SELECT COUNT(*) FROM titles WHERE provider=p.id AND success IS NOT NULL),(SELECT COUNT(*) FROM titles WHERE provider=p.id AND due<=?2),(SELECT COUNT(*) FROM titles WHERE provider=p.id AND failures>0) FROM providers p WHERE id=?1")?;
+        let mut stmt=db.prepare("SELECT p.interval,p.complete,p.discovery,p.updates,p.attempt,p.success,p.failures,p.kind,p.retry,(SELECT COUNT(*) FROM titles WHERE provider=p.id AND due<=?2),(SELECT COUNT(*) FROM titles WHERE provider=p.id AND failures>0) FROM providers p WHERE id=?1")?;
         for (id, name) in a.0.config.providers() {
+            let (discovered, loaded) = counts.get(id).copied().unwrap_or_default();
             let provider = stmt.query_row(params![id, now()], |row| {
                 let complete = row.get::<_, bool>(1)?;
                 let attempt = row.get::<_, Option<i64>>(4)?;
                 let failures = row.get::<_, i64>(6)?;
                 let retry_at = row.get::<_, Option<i64>>(8)?;
-                let failed_titles = row.get::<_, i64>(12)?;
+                let failed_titles = row.get::<_, i64>(10)?;
                 let status = a.0.config.availability(id).unwrap_or_else(|| {
                     if retry_at.is_some_and(|t| t > now()) { "backoff" }
                     else if failures > 0 || failed_titles > 0 { "attention" }
@@ -140,7 +143,7 @@ fn snapshot(s: &ServerState) -> Result<Value, ErrBox> {
                     "backfillComplete":complete, "lastDiscovery":date(row.get(2)?), "lastUpdates":date(row.get(3)?),
                     "lastAttempt":date(attempt), "lastSuccess":date(row.get(5)?), "consecutiveFailures":failures,
                     "failureKind":row.get::<_,Option<String>>(7)?, "retryAt":date(retry_at),
-                    "discovered":row.get::<_,i64>(9)?, "loaded":row.get::<_,i64>(10)?, "due":row.get::<_,i64>(11)?,
+                    "discovered":discovered, "loaded":loaded, "due":row.get::<_,i64>(9)?,
                     "failedTitles":failed_titles
                 }))
             })?;
@@ -229,6 +232,15 @@ struct ImportQuery {
     #[serde(default)]
     replace: bool,
 }
+fn catalog_provider_links(item: &umd_core::CatalogItem) -> impl Iterator<Item = (&str, &str)> {
+    item.metadata.get("onlineProviders").and_then(Value::as_object).into_iter().flatten()
+        .filter_map(|(site, value)| {
+            let external = value.as_str()?;
+            ((site == "capibaratraductor" || umd_providers::Site::parse(site).is_some())
+                && umd_core::provider_reference(external)).then_some((site.as_str(), external))
+        })
+}
+
 async fn import_catalog(
     State(s): State<ServerState>,
     Query(query): Query<ImportQuery>,
@@ -251,7 +263,12 @@ async fn import_catalog(
         drop(body);
         let imported = document.items.len();
         let updated = if replace {
-            state.catalog.publish(&document).map_err(internal)?;
+            let mut links = Vec::new();
+            for item in document.items.iter().filter(|item| !item.deleted) {
+                let id = item.id().map_err(internal)?;
+                links.extend(catalog_provider_links(item).map(|(provider, external)| (provider, external, id)));
+            }
+            state.catalog.publish_with_provider_bindings(&document, &links).map_err(internal)?;
             imported
         } else {
             let mut changed = 0usize;
@@ -259,18 +276,12 @@ async fn import_catalog(
                 if item.deleted {
                     continue;
                 }
-                let binding = item
-                    .metadata
-                    .get("onlineProviders")
-                    .and_then(Value::as_object)
-                    .and_then(|map| {
-                        map.iter()
-                            .find_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-                    });
-                if let Some((provider, external)) = binding {
+                let links: Vec<_> = catalog_provider_links(&item)
+                    .map(|(provider, external)| (provider.to_owned(), external.to_owned())).collect();
+                if let Some(((provider, external), additional)) = links.split_first() {
                     if state
                         .catalog
-                        .merge_scraped(&provider, &external, item)
+                        .merge_scraped_with_bindings(provider, external, item, additional)
                         .map_err(internal)?
                     {
                         changed += 1;

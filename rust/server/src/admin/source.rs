@@ -125,7 +125,9 @@ impl Config {
         })
     }
     pub(super) fn providers(&self) -> impl Iterator<Item = (&str, &str)> {
-        PROVIDERS.iter().copied().chain(self.torrent_providers.iter().map(|(id, name)| (id.as_str(), name.as_str())))
+        PROVIDERS.iter().copied()
+            .filter(|(id, _)| *id != TORRENT_FEED || self.bases.contains_key(TORRENT_FEED))
+            .chain(self.torrent_providers.iter().map(|(id, name)| (id.as_str(), name.as_str())))
     }
     pub fn availability(&self, id: &str) -> Option<&'static str> {
         if self.disabled.iter().any(|v| v == id) {

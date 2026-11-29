@@ -30,6 +30,7 @@ function similar(a:string,b:string) {
 export function setupProvider(onAdded: (item: CatalogItem, openDetails: boolean) => Promise<void>) {
   const form = document.querySelector<HTMLFormElement>("#provider-form")!;
   const site = document.querySelector<HTMLSelectElement>("#provider-site")!;
+  const catalogProvider = document.querySelector<HTMLSelectElement>("#catalog-provider")!;
   const type = document.querySelector<HTMLSelectElement>("#provider-type")!;
   const input = document.querySelector<HTMLInputElement>("#provider-query")!;
   const status = document.querySelector<HTMLElement>("#provider-status")!;
@@ -52,10 +53,18 @@ export function setupProvider(onAdded: (item: CatalogItem, openDetails: boolean)
     for (const { box, id, kind } of prefBoxes) {
       box.checked = kind === "enabled" ? providerEnabled(profileId, id) : getProfilePref(profileId, "provider-favorite-" + id) === "true";
     }
-    for (const option of providerOptions()) {
+    const available = providerOptions();
+    for (const option of available) {
       option.hidden = option.disabled = !providerEnabled(profileId, option.value);
     }
     if (site.selectedOptions[0]?.disabled) site.value = "all";
+    if (!profileId) return;
+    const enabled = available.filter(option => !option.disabled);
+    const selected = catalogProvider.value;
+    catalogProvider.replaceChildren(new Option(ui("Todos los proveedores"), ""),
+      ...enabled.map(({text, value}) => new Option(text, value)));
+    catalogProvider.value = enabled.some(option => option.value === selected) ? selected : "";
+    catalogProvider.disabled = !enabled.length;
   };
   const applyPref = (key: string, value: string) => {
     const id = activeProfileId();
@@ -157,7 +166,9 @@ export function setupProvider(onAdded: (item: CatalogItem, openDetails: boolean)
       for (const opt of options) opt.text=locations.find(l=>l.id===opt.value)?.name || defaults.get(opt.value)!;
       for(const l of locations.filter(l=>l.id.startsWith("json-"))) {const opt=new Option(l.name,l.id);opt.dataset.custom="1";site.add(opt);}
       site.value=Array.from(site.options).some(o=>o.value===current)?current:"all";
+      const previousCatalogProvider = catalogProvider.value;
       renderPrefs();
+      if (previousCatalogProvider !== catalogProvider.value) window.dispatchEvent(new Event("umd-catalog-changed"));
       choose.replaceChildren(new Option(ui("Agregar proveedor JSON"),""),...Array.from(site.options).filter(o=>!["local","server","all","capibaratraductor"].includes(o.value)).map(o=>new Option(o.text,o.value)));
       if(edit) choose.value=edit.id || locations.at(-1)?.id || "";
       selected(); feedback.textContent=edit || del ? ui("Preferencias guardadas.") : "";

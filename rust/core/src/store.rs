@@ -770,11 +770,9 @@ impl CatalogStore {
             let rows = stmt.query_map([], |r| r.get(0))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         };
-        let distributors=format!("SELECT DISTINCT name FROM (SELECT org.value->>'name' name FROM rust_catalog_summary s,json_each(s.summary,'$.contributors') org WHERE coalesce(lower(org.value->>'kind'),'organization')='organization' AND EXISTS(SELECT 1 FROM json_each(org.value,'$.credits') c WHERE lower(trim(c.value->>'role')) IN {}) UNION SELECT p.key FROM rust_catalog_summary s,json_each(s.summary,'$.onlineProviders') p) WHERE name IS NOT NULL ORDER BY name COLLATE NOCASE",crate::filters::DISTRIBUTOR_ROLES_SQL);
         let choices = serde_json::json!({
             "category":values("SELECT DISTINCT CAST(c.value AS TEXT) FROM rust_catalog_summary s,json_each(s.summary,'$.categories') c WHERE c.type='text' ORDER BY 1 COLLATE NOCASE")?,
             "year":values("SELECT DISTINCT CAST(summary->>'releaseYear' AS TEXT) FROM rust_catalog_summary WHERE summary->>'releaseYear' IS NOT NULL ORDER BY 1 DESC")?,
-            "distributor":values(&distributors)?
         });
         self.2.lock().map_err(|_| Error::Lock)?.filters =
             Some((revision, updated, choices.clone()));
@@ -828,12 +826,27 @@ impl CatalogStore {
     }
 
     pub fn publish(&self, document: &CatalogDocument) -> Result<CatalogMetadata> {
+        self.publish_with_provider_bindings(document, &[])
+    }
+
+    pub fn publish_with_provider_bindings(
+        &self,
+        document: &CatalogDocument,
+        bindings: &[(&str, &str, Uuid)],
+    ) -> Result<CatalogMetadata> {
         document.validate()?;
         let prepared = prepare_import(document)?;
         let mut connection = self.0.lock().map_err(|_| Error::Lock)?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         Self::write_import(&transaction, document, true, prepared.into_iter().map(Ok))?;
+        for (provider, external, id) in bindings {
+            transaction.execute(
+                "INSERT INTO rust_crawl_bindings(provider,external,item_id) VALUES(?1,?2,?3)
+                 ON CONFLICT(provider,external) DO NOTHING",
+                params![provider, external, id.to_string()],
+            )?;
+        }
         let metadata = Self::metadata_from(&transaction)?;
         transaction.commit()?;
         self.2.lock().map_err(|_| Error::Lock)?.metadata =

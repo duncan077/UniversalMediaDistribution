@@ -856,7 +856,10 @@ async fn online_page_at(
             ("year", year.as_deref()),
             ("category", f.category.as_deref()),
             ("status", f.status.as_deref()),
-            ("provider", f.provider.as_deref()),
+            (
+                "provider",
+                f.source_provider.as_deref().or(f.provider.as_deref()),
+            ),
             ("subtypeGroup", f.subtype_group.as_deref()),
         ] {
             if let Some(v) = value.filter(|v| !v.is_empty()) {
@@ -889,6 +892,11 @@ async fn online_page_at(
             .filter(|item| {
                 query.filters.subtype_group.as_deref()
                     .is_none_or(|group| item.matches_subtype_group(group))
+            })
+            .filter(|item| {
+                // The server's provider filter also matches distribution credits.
+                query.filters.source_provider.as_deref()
+                    .is_none_or(|provider| item.matches_source_provider(provider))
             })
             .collect(),
         local_matches: Default::default(),
@@ -1212,7 +1220,7 @@ mod online_catalog_tests {
     }
 
     #[tokio::test]
-    async fn older_server_book_search_preserves_filters_and_pagination() {
+    async fn older_server_book_search_preserves_subtype_provider_and_pagination() {
         use axum::{http::StatusCode, response::IntoResponse};
         let app = Router::new().route(
             "/api/v1/catalog/search",
@@ -1221,12 +1229,14 @@ mod online_catalog_tests {
                     return StatusCode::BAD_REQUEST.into_response();
                 }
                 assert_eq!(query["mediaType"], "book");
+                assert_eq!(query["provider"], "zonatmo");
                 assert_eq!(query["cursor"], "previous");
                 let document = serde_json::json!({
                     "format": "universal-media-distribution.catalog", "version":1,
                     "items": [
-                        {"syncId":Uuid::from_u128(11),"name":"Obra","subtype":"manga","mediaType":"book"},
-                        {"syncId":Uuid::from_u128(12),"name":"Obra","subtype":"novel","mediaType":"book"}
+                        {"syncId":Uuid::from_u128(11),"name":"Obra","subtype":"manga","mediaType":"book", "onlineProviders":{"zonatmo":"manga"}},
+                        {"syncId":Uuid::from_u128(12),"name":"Obra","subtype":"novel","mediaType":"book", "onlineProviders":{"zonatmo":"novela"}},
+                        {"syncId":Uuid::from_u128(13),"name":"Otra","subtype":"manga","mediaType":"book"}
                     ]
                 });
                 ([("x-umd-next-cursor", "next")], Json(document)).into_response()
@@ -1242,13 +1252,14 @@ mod online_catalog_tests {
             cursor: Some("previous".into()),
             filters: umd_core::CatalogFilters {
                 subtype_group: Some("manga".into()),
+                source_provider: Some("zonatmo".into()),
                 ..Default::default()
             },
             ..Default::default()
         };
         let page = online_page(&store, query, false, false).await.unwrap();
         assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].subtype, "manga");
+        assert_eq!(page.items[0].sync_id, Some(Uuid::from_u128(11)));
         assert_eq!(page.next.as_deref(), Some("next"));
         server.abort();
     }

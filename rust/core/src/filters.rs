@@ -183,6 +183,11 @@ pub fn apply(f: &CatalogFilters, sql: &mut String, args: &mut Vec<Value>) {
                 WHERE src.key IS NOT NULL AND umd_label(src.key)=?{i}))"
         ));
     }
+    if let Some(provider) = f.source_provider.as_deref().filter(|s| !s.is_empty()) {
+        sql.push_str(" AND EXISTS(SELECT 1 FROM json_each(s.summary,'$.onlineProviders') AS src
+            WHERE src.key = ? COLLATE NOCASE AND src.type='text' AND length(trim(src.value)) > 0)");
+        args.push(provider.to_owned().into());
+    }
     const SUBTYPE: &str =
         "replace(replace(replace(replace(lower(s.summary->>'subtype'),'movie.',''),'book.',''),'-','_'),' ','_')";
     if let Some(group) = &f.subtype_group {

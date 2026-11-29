@@ -4,6 +4,7 @@ import test from "node:test";
 import {catalogGroup, groupMedia} from "../src/catalog-types.ts";
 import {unifyCatalog} from "../src/catalog-union.ts";
 import {adultFilterKey, hideAdult, isAdultTitle} from "../src/content-filter.ts";
+import {readerEdge} from "../src/reader-navigation.ts";
 import {automaticSubtitle, manualSubtitle, preferredSubtitleLanguage, trackLanguage} from "../src/subtitle-language.ts";
 import {
   isHttpsUrl,
@@ -34,6 +35,47 @@ function memoryStorage(initial = {}) {
     snapshot() { return Object.fromEntries(map); },
   };
 }
+
+test("wheel momentum reaches the reader edge without turning the page", () => {
+  const edge = readerEdge();
+  let turns = 0;
+  const advance = () => {
+    turns++;
+    edge.observe(false);
+    return true;
+  };
+
+  assert.equal(edge.wheel(0, false, advance), false);
+  edge.observe(true);
+  assert.equal(edge.wheel(60, true, advance), false);
+  assert.equal(edge.wheel(215, true, advance), false);
+  assert.equal(turns, 0);
+
+  assert.equal(edge.wheel(450, true, advance), true);
+  assert.equal(edge.wheel(500, false, advance), true);
+  assert.equal(turns, 1);
+});
+
+test("an image that fits the reader still requires two downward gestures", () => {
+  const edge = readerEdge();
+  const advance = () => true;
+
+  assert.equal(edge.wheel(0, true, advance), false);
+  assert.equal(edge.wheel(90, true, advance), false);
+  assert.equal(edge.wheel(350, true, advance), true);
+});
+
+test("a swipe only turns the page if it starts at an already reached edge", () => {
+  const edge = readerEdge();
+  const startedAtEdge = edge.atArmedEdge();
+  edge.observe(true);
+  assert.equal(edge.turn(true, startedAtEdge), false);
+  assert.equal(edge.turn(true, edge.atArmedEdge()), true);
+
+  edge.observe(false);
+  assert.equal(edge.turn(true), false);
+  assert.equal(edge.turn(true), true);
+});
 
 test("automatic subtitles use the configured language or the device locale", () => {
   assert.equal(preferredSubtitleLanguage(null, "es-AR"), "es-AR");

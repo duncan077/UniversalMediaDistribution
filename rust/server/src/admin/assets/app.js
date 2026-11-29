@@ -86,6 +86,8 @@ function renderSnapshot(data) {
     followedRun = null;
   } else if (crawlerRunning) text("crawl-message", "Scraper en curso. El historial y los logs muestran su actividad.");
   providerNames = new Map(data.providers.map(provider => [provider.id, provider.name]));
+  byId("no-torrent-providers").hidden = data.providers.some(provider =>
+    provider.id === "torrent-feed" || provider.id.startsWith("torrent-feed-"));
   text("catalog-count", number.format(data.catalog.titles));
   text("catalog-date", `Revisión ${number.format(data.catalog.revision)} · ${date(data.catalog.updatedAt)}`);
   text("crawl-state", data.crawlerRunning ? "En curso" : "En reposo");

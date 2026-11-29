@@ -345,6 +345,15 @@ pub async fn json_provider_add(
     }
     item.sync_id = Some(id);
 
+    let providers = item
+        .metadata
+        .entry("onlineProviders".into())
+        .or_insert_with(|| serde_json::json!({}));
+    if !providers.is_object() {
+        *providers = serde_json::json!({});
+    }
+    providers[site.as_str()] = id.to_string().into();
+
     let store = store.inner().clone();
     crate::work(move || {
         store

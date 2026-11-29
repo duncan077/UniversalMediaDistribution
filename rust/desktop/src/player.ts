@@ -2,6 +2,7 @@ import {formatMediaTime, nativePlayer} from "./native-player";
 import {attachPlaybackOverlay} from "./playback-overlay";
 import {ui, displayTitle} from "./locale";
 import {readerMotion} from "./reader-motion";
+import {readerEdge} from "./reader-navigation";
 import {followProvider} from "./provider-playback";
 import {activeProfileId, getProfilePref, invokeProfile, preferredProvidersForProfile, providerEnabled, windowProfile, writeProfilePref} from "./profile-context";
 import {disabledProvidersForProfile} from "./profile-prefs";
@@ -2324,8 +2325,7 @@ async function play(
   }, { passive: true });
 
   dialog.classList.add("immersive-reader");
-  let readerEnd = () => {};
-  const motion = readerMotion(viewport, toolbar, () => readerEnd());
+  const motion = readerMotion(viewport, toolbar);
   dialog.addEventListener("close", () => motion.close(), { once: true });
 
   const pdfjs = kind === "pdf" ? await import("pdfjs-dist") : null;
@@ -2438,13 +2438,20 @@ async function play(
     };
 
     const atPageEnd = () => viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 2;
+    const edge = readerEdge();
+    const canStep = (direction: -1 | 1) => direction < 0
+      ? page > 1 || chapterNav?.hasPrev === true
+      : page < pages || chapterNav?.hasNext === true;
+    const syncNavigation = () => {
+      prev.disabled = !canStep(-1);
+      next.disabled = !canStep(1);
+    };
     let recorded: {page: number; completed: boolean} | undefined;
     const update = (value: number, completed = value === pages && atPageEnd()) => {
       page = shownPage = value;
       position.value = String(page);
       if (chapterSelect) chapterSelect.value = String(page);
-      prev.disabled = page <= 1;
-      next.disabled = page >= pages;
+      syncNavigation();
       if (entry.target && (recorded?.page !== page || recorded.completed !== completed)) {
         recorded = {page, completed};
         persist(entry.target, page, "page", completed, error);
@@ -2469,8 +2476,7 @@ async function play(
       } finally {
         rendering = false;
         if (!closed) {
-          prev.disabled = page <= 1;
-          next.disabled = page >= pages;
+          syncNavigation();
           position.disabled = pagedBtn.disabled = contBtn.disabled = false;
         }
       }
@@ -2479,63 +2485,61 @@ async function play(
     const go = (value: number) => {
       if (rendering) return;
       page = Math.max(1, Math.min(pages, Number.isFinite(value) ? Math.floor(value) : page));
+      edge.observe(false);
       if (continuous) continuous.go(page);
       else void render();
     };
 
     let changingChapter = false;
-    const nextChapter = () => {
-      if (closed || !dialog.open || changingChapter) return false;
-      update(pages, true);
-      if (!chapterNav?.hasNext) return false;
+    const changeChapter = (direction: -1 | 1, complete = false) => {
+      if (closed || rendering || !dialog.open || changingChapter || !chapterNav) return false;
+      if (direction < 0 ? !chapterNav.hasPrev : !chapterNav.hasNext) return false;
+      if (complete) update(pages, true);
       changingChapter = true;
-      dialog.addEventListener("close", () => chapterNav.openNext(), {once:true});
+      dialog.addEventListener("close", () => {
+        if (direction < 0) chapterNav.openPrev();
+        else chapterNav.openNext();
+      }, {once:true});
       dialog.close();
       return true;
     };
-    let downwardUntil = 0;
-    const atBottom = () => continuous ? continuous.atEnd() : atPageEnd();
-    const turnDown = () => {
-      if (closed || rendering || (!continuous && shownPage !== page) || !atBottom()) return false;
-      if (continuous || page >= pages) return nextChapter();
-      go(page + 1);
+    const atBottom = () => !closed && !rendering && (continuous
+      ? continuous.atEnd()
+      : shownPage === page && atPageEnd());
+    const step = (direction: -1 | 1) => {
+      if (closed || rendering || changingChapter || !canStep(direction)) return false;
+      const target = page + direction;
+      if (target < 1 || target > pages) return changeChapter(direction, direction > 0 && atBottom());
+      go(target);
       return true;
     };
-    readerEnd = () => { if (continuous) turnDown(); };
+    const turnDown = () => continuous ? changeChapter(1, true) : step(1);
     viewport.addEventListener("scroll", () => {
+      if (!closed && !rendering && viewport.scrollHeight > viewport.clientHeight + 2) edge.observe(atPageEnd());
       if (!closed && !rendering && readingMode === "paged" && shownPage === pages && page === pages && atPageEnd()) {
         update(pages, true);
       }
-      if (continuous && performance.now() <= downwardUntil && continuous.atEnd()) nextChapter();
     }, {passive:true});
-    let lastWheel = -Infinity;
-    let wheelTurned = false;
     viewport.addEventListener("wheel", event => {
-      if (event.deltaY < 0) downwardUntil = 0;
-      if (event.ctrlKey || event.deltaY <= 0 || Math.abs(event.deltaX) >= event.deltaY) return;
-      const now = performance.now();
-      if (now - lastWheel > 180) wheelTurned = false;
-      lastWheel = now;
-      downwardUntil = now + 450;
-      wheelTurned ||= turnDown();
-      if (wheelTurned) event.preventDefault();
+      if (event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+      if (event.deltaY < 0) { edge.observe(false); return; }
+      if (edge.wheel(event.timeStamp, atBottom(), turnDown)) event.preventDefault();
     }, {passive:false});
-    let touchStart: {x:number;y:number} | undefined;
+    let touchStart: {x:number;y:number;atEdge:boolean} | undefined;
     viewport.addEventListener("touchstart", event => {
       const point = event.touches.length === 1 ? event.touches[0] : null;
-      touchStart = point ? {x:point.clientX,y:point.clientY} : undefined;
+      touchStart = point ? {x:point.clientX, y:point.clientY, atEdge:atBottom() && edge.atArmedEdge()} : undefined;
     }, {passive:true});
     viewport.addEventListener("touchend", event => {
       const start = touchStart, end = event.changedTouches[0];
       touchStart = undefined;
       if (!start || !end || start.y - end.clientY < Math.max(24, Math.abs(start.x - end.clientX))) return;
-      downwardUntil = performance.now() + 1200;
-      turnDown();
+      if (edge.turn(atBottom(), start.atEdge)) turnDown();
     }, {passive:true});
     viewport.addEventListener("touchcancel", () => { touchStart = undefined; }, {passive:true});
 
-    prev.addEventListener("click", () => go(page - 1));
-    next.addEventListener("click", () => go(page + 1));
+    prev.addEventListener("click", () => step(-1));
+    next.addEventListener("click", () => step(1));
     if(kind==="epub"){
       const contents=node("select");contents.setAttribute("aria-label",ui("Índice"));
       const response=await fetch(safeUrls[0].replace(/section-\d+\.json$/, "contents.json"));
@@ -2552,23 +2556,21 @@ async function play(
       const target = event.target as HTMLElement | null;
       if (target?.matches("input,select")) return;
       const isTv = document.documentElement.classList.contains("television");
-      if ((target === viewport || viewport.contains(target)) && (event.key === "ArrowDown" || event.key === "PageDown")) {
-        downwardUntil = performance.now() + 450;
-        if (turnDown()) event.preventDefault();
+      const inReader = target === viewport || viewport.contains(target);
+      if (inReader && (event.key === "ArrowDown" || event.key === "PageDown")) {
+        const canAdvance = continuous ? chapterNav?.hasNext : canStep(1);
+        if (atBottom() && canAdvance) {
+          event.preventDefault();
+          if (!event.repeat && edge.turn(true)) turnDown();
+        }
         return;
       }
-      if (isTv && (continuous || target !== viewport)) return;
+      if (isTv && !inReader) return;
       if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
         event.preventDefault();
-        go(page + (event.key === "ArrowRight" ? 1 : -1));
-      } else if (chapterNav && event.key === "[" && chapterNav.hasPrev) {
-        event.preventDefault();
-        dialog.addEventListener("close", () => chapterNav.openPrev(), { once: true });
-        dialog.close();
-      } else if (chapterNav && event.key === "]" && chapterNav.hasNext) {
-        event.preventDefault();
-        dialog.addEventListener("close", () => chapterNav.openNext(), { once: true });
-        dialog.close();
+        if (!event.repeat) step(event.key === "ArrowRight" ? 1 : -1);
+      } else if (event.key === "[" || event.key === "]") {
+        if (!event.repeat && changeChapter(event.key === "[" ? -1 : 1)) event.preventDefault();
       }
     });
 
@@ -2581,6 +2583,7 @@ async function play(
     };
 
     const applyMode = async () => {
+      edge.observe(false);
       continuous?.close();
       continuous = undefined;
       cancelAllTasks();

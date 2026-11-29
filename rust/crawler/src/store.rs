@@ -563,13 +563,14 @@ mod tests {
             .catalog
             .merge_scraped("jkanime", "naruto", item)
             .unwrap();
-        let mut doc = store.catalog.export().unwrap();
+        let mut doc = store.catalog.export_with_provider_bindings().unwrap();
         doc.source_label = Some("UMD WebView Crawler".into());
 
         let json = serde_json::to_vec(&doc).unwrap();
         let parsed = CatalogDocument::parse(&json).unwrap();
         assert_eq!(parsed.items.len(), 1);
         assert_eq!(parsed.items[0].name, "Naruto");
+        assert_eq!(parsed.items[0].metadata["onlineProviders"]["jkanime"], "naruto");
         assert_eq!(parsed.source_label.as_deref(), Some("UMD WebView Crawler"));
 
         let _ = std::fs::remove_dir_all(&dir);

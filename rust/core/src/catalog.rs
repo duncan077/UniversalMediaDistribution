@@ -281,6 +281,18 @@ impl CatalogItem {
         crate::filters::matches_subtype_group(&self.media_type, &self.subtype, group)
     }
 
+    pub fn matches_source_provider(&self, provider: &str) -> bool {
+        self.metadata
+            .get("onlineProviders")
+            .and_then(Value::as_object)
+            .is_some_and(|links| {
+                links.iter().any(|(id, reference)| {
+                    id.eq_ignore_ascii_case(provider)
+                        && reference.as_str().is_some_and(|value| !value.trim().is_empty())
+                })
+            })
+    }
+
     pub fn id(&self) -> Result<Uuid> {
         if let Some(id) = self.sync_id {
             if (self.media_type.is_ascii() && !self.media_type.eq_ignore_ascii_case("book"))
@@ -452,6 +464,7 @@ pub struct CatalogFilters {
     pub genre: Option<String>,
     pub category: Option<String>,
     pub provider: Option<String>,
+    pub source_provider: Option<String>,
     pub status: Option<String>,
     pub subtype_group: Option<String>,
     #[serde(default)]
@@ -471,7 +484,11 @@ impl CatalogQuery {
         let f = &self.filters;
         if f.year.is_some_and(|y| !(1800..=2200).contains(&y))
             || f.genre.as_deref().is_some_and(|s| !valid_genre_key(s))
-            || f.category.iter().chain(&f.provider).any(|s| s.len() > 800)
+            || f.category
+                .iter()
+                .chain(&f.provider)
+                .chain(&f.source_provider)
+                .any(|s| s.len() > 800)
             || f.status.as_ref().is_some_and(|s| {
                 ![
                     "unknown",

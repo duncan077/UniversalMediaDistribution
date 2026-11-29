@@ -15,7 +15,13 @@ val tauriProperties = Properties().apply {
 }
 
 android {
-    System.getenv("ANDROID_NDK_HOME")?.let { ndkPath = it }
+    System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }?.let { ndk ->
+        val properties = Properties().apply {
+            file("$ndk/source.properties").inputStream().use { load(it) }
+        }
+        ndkVersion = properties.getProperty("Pkg.Revision")
+        ndkPath = ndk
+    }
     compileSdk = 37
     namespace = "org.universalmediadistribution.rust"
     defaultConfig {

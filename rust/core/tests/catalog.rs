@@ -3,6 +3,29 @@ use umd_core::{CatalogDocument, CatalogQuery, CatalogStore, ListEdit};
 use uuid::Uuid;
 
 #[test]
+fn source_filter_matches_provider_bindings_and_preserves_legacy_distributor_filter() {
+    let store = CatalogStore::in_memory().unwrap();
+    let items = [
+        json!({"name":"Proveedor", "mediaType":"movie", "subtype":"movie",
+            "onlineProviders":{"jkanime":"obra"}}),
+        json!({"name":"Distribuidor", "mediaType":"movie", "subtype":"movie",
+            "contributors":[{"name":"JKAnime", "credits":[{"role":"distributor"}]}]}),
+        json!({"name":"Sin enlace", "mediaType":"movie", "subtype":"movie",
+            "onlineProviders":{"jkanime":null}}),
+    ].into_iter().map(|item| serde_json::from_value(item).unwrap()).collect();
+    store.import(&CatalogDocument::new(items), false).unwrap();
+
+    let query = serde_json::from_value(json!({"sourceProvider":"JKAnime", "summary":true})).unwrap();
+    let page = store.page(&query).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.page.document.items[0].name, "Proveedor");
+    assert!(page.page.document.items[0].matches_source_provider("JKAnime"));
+
+    let legacy = serde_json::from_value(json!({"provider":"jkanime"})).unwrap();
+    assert!(store.page(&legacy).unwrap().page.document.items.iter().any(|item| item.name == "Distribuidor"));
+}
+
+#[test]
 fn catalog_and_public_search_separate_same_name_comics_manga_and_novels() {
     let store = CatalogStore::in_memory().unwrap();
     let items: Vec<_> = ["book.manga", "book.novel", "book.light_novel", "book.comic"]

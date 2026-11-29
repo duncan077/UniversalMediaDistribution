@@ -249,6 +249,7 @@ impl Search {
                 status: self.status,
                 subtype_group: self.subtype_group,
                 summary: self.summary,
+                ..Default::default()
             },
         })
     }
