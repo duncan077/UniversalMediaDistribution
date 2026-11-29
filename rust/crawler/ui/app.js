@@ -73,6 +73,7 @@ function showStatus(message) {
 let pollTimer = null;
 let isRunning = false;
 let webviewOpen = false;
+let savingParallel = false;
 let savingProviders = new Set();
 let providerNames = new Map();
 
@@ -129,17 +130,27 @@ function render(snapshot) {
   if (document.activeElement !== autoBox) {
     autoBox.checked = Boolean(snapshot.autoScrapeManual);
   }
+  const adBox = byId("opt-block-ads");
+  if (!adBox.disabled) adBox.checked = Boolean(snapshot.blockWebviewAds);
   byId("btn-scrape-page").disabled = !snapshot.webviewHost;
   byId("btn-close-webview").disabled = !snapshot.webviewHost;
   byId("data-dir").textContent = `Datos locales: ${snapshot.dataDirectory}`;
 
+  const parallelSelect = byId("opt-parallel");
+  if (!savingParallel) parallelSelect.value = String(snapshot.parallelWebviews);
+  parallelSelect.disabled = isRunning || savingParallel;
+
+  const activeProviders = snapshot.live.activeProviders;
+  const activeCount = Object.keys(activeProviders).length;
   const runBadge = byId("run-badge");
-  runBadge.textContent = isRunning
-    ? `Extrayendo: ${snapshot.live.activeProviderName || "…"}`
-    : "En reposo";
+  if (activeCount > 0) {
+    runBadge.textContent = `Extrayendo ${activeCount} ${activeCount === 1 ? "proveedor" : "proveedores"}`;
+  } else {
+    runBadge.textContent = isRunning ? snapshot.live.activeProviderName || "Extrayendo…" : "En reposo";
+  }
   runBadge.dataset.tone = isRunning ? "running" : "neutral";
 
-  byId("btn-start").disabled = isRunning || enabledCount === 0;
+  byId("btn-start").disabled = isRunning || savingParallel || enabledCount === 0;
   byId("btn-stop").disabled = !isRunning;
   byId("btn-export").disabled = snapshot.catalogTitles === 0;
   byId("btn-clear").disabled = isRunning || snapshot.catalogTitles === 0;
@@ -149,18 +160,19 @@ function render(snapshot) {
     showStatus(`${snapshot.live.message}${suffix}`);
   }
 
-  renderProviders(snapshot.providers);
+  renderProviders(snapshot.providers, activeProviders);
   renderEvents(snapshot.events);
   schedulePoll();
 }
 
-function renderProviders(providers) {
+function renderProviders(providers, activeProviders) {
   const activeEl = document.activeElement;
   if (activeEl?.dataset.providerEdit || savingProviders.size > 0) return;
 
   const frag = document.createDocumentFragment();
   for (const p of providers) {
     const tr = document.createElement("tr");
+    const progress = activeProviders[p.id];
 
     const toggleWrap = document.createElement("label");
     toggleWrap.className = "check";
@@ -183,10 +195,12 @@ function renderProviders(providers) {
     }
 
     const statusCell = cell(tr, badge(p.status));
-    if (p.failureKind) {
+    if (progress || p.failureKind) {
       const sub = document.createElement("span");
       sub.className = "sub";
-      sub.textContent = label(p.failureKind);
+      sub.textContent = progress
+        ? [label(progress.stage), progress.currentItem].filter(Boolean).join(" · ")
+        : label(p.failureKind);
       statusCell.append(sub);
     }
 
@@ -242,7 +256,7 @@ function renderProviders(providers) {
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "secondary small";
-    openBtn.textContent = "Abrir WebView";
+    openBtn.textContent = progress ? "Mostrar WebView" : "Abrir WebView";
     openBtn.addEventListener("click", async () => {
       openBtn.disabled = true;
       try {
@@ -260,7 +274,7 @@ function renderProviders(providers) {
     runOneBtn.type = "button";
     runOneBtn.className = "small";
     runOneBtn.textContent = "Extraer";
-    runOneBtn.disabled = isRunning || !p.enabled;
+    runOneBtn.disabled = isRunning || savingParallel || !p.enabled;
     runOneBtn.title = p.enabled ? "Extraer solo este proveedor" : "Habilitalo primero en la columna Usar WebView";
     runOneBtn.addEventListener("click", () => startCrawl(p.id));
 
@@ -319,6 +333,7 @@ function schedulePoll() {
 }
 
 async function startCrawl(providerId = null) {
+  if (savingParallel) return;
   showError("");
   try {
     await invoke("crawler_start", {
@@ -332,6 +347,23 @@ async function startCrawl(providerId = null) {
 }
 
 byId("btn-start").addEventListener("click", () => startCrawl(null));
+
+byId("opt-parallel").addEventListener("change", async event => {
+  const select = event.currentTarget;
+  savingParallel = true;
+  select.disabled = true;
+  byId("btn-start").disabled = true;
+  try {
+    await invoke("crawler_set_parallel_webviews", { count: Number(select.value) });
+    showError("");
+  } catch (err) {
+    showError(String(err));
+  } finally {
+    savingParallel = false;
+    select.disabled = isRunning;
+    await refresh();
+  }
+});
 
 byId("btn-stop").addEventListener("click", async () => {
   try {
@@ -348,10 +380,25 @@ byId("opt-auto-manual").addEventListener("change", async () => {
     await invoke("crawler_set_auto_scrape_manual", { enabled });
     showError("");
     showStatus(enabled
-      ? "Extracción automática al cambiar de página en el WebView activada."
-      : "Extracción automática al cambiar de página desactivada (podés usar «Extraer página actual»).");
+      ? "Extracción automática al cambiar de página activada."
+      : "Extracción automática al cambiar de página desactivada.");
   } catch (err) {
     showError(String(err));
+  }
+});
+
+byId("opt-block-ads").addEventListener("change", async event => {
+  const checkbox = event.currentTarget;
+  checkbox.disabled = true;
+  try {
+    await invoke("crawler_set_block_webview_ads", { enabled: checkbox.checked });
+    showError("");
+    showStatus("El cambio se aplica al abrir las ventanas WebView.");
+  } catch (err) {
+    checkbox.checked = !checkbox.checked;
+    showError(String(err));
+  } finally {
+    checkbox.disabled = false;
   }
 });
 

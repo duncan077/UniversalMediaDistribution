@@ -1,6 +1,6 @@
 [package]
 name = "umd-desktop"
-version = "0.1.32"
+version = "0.1.33"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -21,6 +21,7 @@ tokio-util = { version = "0.7", features = ["io", "io-util"] }
 adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 chrono.workspace = true
 umd-core.workspace = true
+umd-webview-filter.workspace = true
 umd-providers = { path = "../../providers" }
 serde.workspace = true
 serde_json.workspace = true
@@ -72,6 +73,5 @@ jni = "0.21"
 gtk = "0.18"
 javascriptcore-rs = "1.1"
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
-adblock = { version = "0.13.6", default-features = false, features = ["content-blocking"] }
 
 

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
-use umd_core::{CatalogDocument, CatalogQuery, CatalogStore};
+use umd_core::{CatalogDocument, CatalogFilters, CatalogItem, CatalogQuery, CatalogStore};
 use uuid::Uuid;
 mod admin;
 pub use admin::Admin;
@@ -332,23 +332,115 @@ async fn item(
         let mut document = catalog
             .encode_public_item_with_thumbnails(id, 8 << 20, thumbnails.as_ref().map(ThumbnailCache::urls))?
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "Title not found".into()))?;
-        let links: BTreeMap<_, _> = catalog.item_bindings(id)?.into_iter()
+        let mut links: BTreeMap<_, _> = catalog.item_bindings(id)?.into_iter()
             .filter(|(site, external)| (site == "capibaratraductor" || umd_providers::Site::parse(site).is_some())
                 && umd_core::provider_reference(external))
             .collect();
-        if !links.is_empty() {
-            let mut item = CatalogDocument::parse(&document)?;
-            if let Some(title) = item.items.first_mut() {
-                title.metadata.insert("onlineProviders".into(), json!(links));
+        let mut item = CatalogDocument::parse(&document)?;
+        if let Some(title) = item.items.first_mut() {
+            if !links.contains_key("framextv") {
+                if let Some(external) = framex_catalog_link(&catalog, id, title)? {
+                    links.insert("framextv".into(), external);
+                }
             }
-            document = serde_json::to_vec(&item).map_err(umd_core::Error::from)?;
-            if document.len() > 8 << 20 {
-                return Err(umd_core::Error::DocumentTooLarge(8 << 20).into());
+            if !links.is_empty() {
+                let mut providers = title.metadata.get("onlineProviders")
+                    .and_then(Value::as_object).cloned().unwrap_or_default();
+                providers.extend(links.into_iter().map(|(site, id)| (site, Value::String(id))));
+                title.metadata.insert("onlineProviders".into(), Value::Object(providers));
+                document = serde_json::to_vec(&item).map_err(umd_core::Error::from)?;
+                if document.len() > 8 << 20 {
+                    return Err(umd_core::Error::DocumentTooLarge(8 << 20).into());
+                }
             }
         }
         Ok(limits::json_bytes(document))
     })
     .await
+}
+
+fn framex_catalog_link(catalog: &CatalogStore, id: Uuid, title: &CatalogItem) -> umd_core::Result<Option<String>> {
+    if !title.media_type.eq_ignore_ascii_case("movie") {
+        return Ok(None);
+    }
+    if let Some(external) = title.metadata.get("onlineProviders")
+        .and_then(|links| links.get("framextv")).and_then(Value::as_str)
+        .and_then(umd_providers::canonical_framex_id)
+    {
+        return Ok(Some(external));
+    }
+    let Some(year) = title.release_year_number() else { return Ok(None); };
+    let original = title.metadata.get("originalName").and_then(Value::as_str).unwrap_or("");
+    let original = original.trim();
+    if original.is_empty() || original.len() > 800 {
+        return Ok(None);
+    }
+    // Only use a uniquely identified existing Framex edition. The provider binding remains on its own record.
+    let matches = catalog.search(&CatalogQuery {
+        q: original.into(), media_type: Some("movie".into()), limit: Some(20),
+        filters: CatalogFilters {
+            year: Some(year), source_provider: Some("framextv".into()), summary: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?.page;
+    if matches.continuation_token.is_some() {
+        return Ok(None);
+    }
+    let key = title.key();
+    let original = umd_core::normalize(original);
+    let mut found = None;
+    for candidate in matches.document.items {
+        let candidate_id = candidate.id()?;
+        if candidate_id == id || candidate.deleted || candidate.adult() != title.adult()
+            || candidate.release_year_number() != Some(year)
+            || !candidate.key().splitn(3, ':').take(2).eq(key.splitn(3, ':').take(2))
+            || umd_core::normalize(&candidate.name) != original
+        {
+            continue;
+        }
+        for (provider, external) in catalog.item_bindings(candidate_id)? {
+            if provider == "framextv" {
+                if let Some(external) = umd_providers::canonical_framex_id(&external) {
+                    if found.as_ref().is_some_and(|value| value != &external) {
+                        return Ok(None);
+                    }
+                    found = Some(external);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+#[test]
+fn framex_link_for_translated_catalog_title_uses_the_correct_release() {
+    let directory = tempfile::tempdir().unwrap();
+    let catalog = CatalogStore::open(directory.path().join("catalog.db")).unwrap();
+    let local: CatalogItem = serde_json::from_value(json!({
+        "name":"Amos del Universo", "originalName":"Masters of the Universe", "releaseDate":"2026",
+        "mediaType":"movie", "subtype":"movie"
+    })).unwrap();
+    for (year, external) in [(1987, "movie/11649"), (2026, "movie/454639")] {
+        let other: CatalogItem = serde_json::from_value(json!({
+            "name":"Masters of the Universe", "releaseYear":year, "mediaType":"movie", "subtype":"movie"
+        })).unwrap();
+        catalog.merge_scraped("framextv", external, other).unwrap();
+    }
+    assert_eq!(
+        framex_catalog_link(&catalog, local.id().unwrap(), &local).unwrap().as_deref(),
+        Some("movie/454639"),
+    );
+    let mut ambiguous = local;
+    ambiguous.metadata.remove("releaseDate");
+    assert!(framex_catalog_link(&catalog, ambiguous.id().unwrap(), &ambiguous).unwrap().is_none());
+    let other: CatalogItem = serde_json::from_value(json!({
+        "name":"Masters of the Universe", "releaseYear":2026, "mediaType":"movie", "subtype":"movie"
+    })).unwrap();
+    catalog.merge_scraped("framextv", "movie/999999", other).unwrap();
+    ambiguous.metadata.insert("releaseDate".into(), json!("2026"));
+    assert!(framex_catalog_link(&catalog, ambiguous.id().unwrap(), &ambiguous).unwrap().is_none());
 }
 
 #[derive(Deserialize)]

@@ -68,8 +68,10 @@ def package(binary: Path, output: Path) -> Path:
                 "Requiere Microsoft Edge WebView2 Runtime (incluido en Windows 10/11).\n\n"
                 "Uso:\n"
                 "1. Activá únicamente los proveedores que quieras extraer mediante WebView.\n"
-                "2. Pulsá 'Extraer habilitados' (extrae de a un proveedor y un título a la vez).\n"
-                "3. Pulsá 'Exportar JSON para Admin' y subí ese archivo en /admin -> Importar catálogo JSON.\n\n"
+                "2. En 'Extracción', elegí el modo en serie o hasta cuatro proveedores en paralelo.\n"
+                "3. Pulsá 'Extraer habilitados'.\n"
+                "4. Pulsá 'Exportar JSON para Admin' y subí ese archivo en /admin -> Importar catálogo JSON.\n\n"
+                "'Bloquear anuncios' viene activado. El cambio se aplica al abrir los WebViews.\n\n"
                 "Los datos locales (crawler.db y catalog.db) se guardan en el directorio AppData del usuario\n"
                 "(podés cambiarlo con la variable de entorno UMD_CRAWLER_DATA_DIRECTORY).\n"
             )

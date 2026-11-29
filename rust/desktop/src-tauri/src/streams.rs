@@ -837,6 +837,11 @@ pub async fn resolve_video(
     filter: tauri::State<'_, crate::ad_filter::Directory>,
 ) -> CommandResult<VideoResolution> {
     let url = Url::parse(address.trim()).map_err(|_| "Enlace de video inválido.")?;
+    if web_fallback == Some(true) {
+        if let Some(player) = umd_providers::canonical_framex_embed_url(&url) {
+            return Ok(VideoResolution::Web { provider_player: player.into() });
+        }
+    }
     if trusted_server(&store, &url)? {
         if let Some(stream) = direct_media(url.clone(), "") {
             return Ok(VideoResolution::Direct(stream));

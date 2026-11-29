@@ -6603,10 +6603,11 @@ dependencies = [
 
 [[package]]
 name = "umd-crawler"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "gtk",
  "image",
  "reqwest 0.12.28",
  "rusqlite",
@@ -6619,13 +6620,15 @@ dependencies = [
  "tokio",
  "umd-core",
  "umd-providers",
+ "umd-webview-filter",
  "url",
  "uuid",
+ "webkit2gtk",
 ]
 
 [[package]]
 name = "umd-desktop"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "adblock",
  "axum",
@@ -6665,6 +6668,7 @@ dependencies = [
  "tokio-util",
  "umd-core",
  "umd-providers",
+ "umd-webview-filter",
  "url",
  "uuid",
  "webkit2gtk",
@@ -6694,7 +6698,7 @@ dependencies = [
 
 [[package]]
 name = "umd-server"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -6723,6 +6727,19 @@ dependencies = [
  "umd-providers",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "umd-webview-filter"
+version = "0.1.0"
+dependencies = [
+ "adblock",
+ "gtk",
+ "serde_json",
+ "tokio",
+ "webkit2gtk",
+ "webview2-com",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

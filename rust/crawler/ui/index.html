@@ -34,7 +34,7 @@
       <article class="panel">
         <h2>Habilitados para WebView</h2>
         <p id="stat-enabled" class="value">0</p>
-        <p class="muted">Solo se extraen los marcados (1 por 1, en serie)</p>
+        <p class="muted">Se extraen los proveedores marcados</p>
       </article>
       <article class="panel">
         <h2>Pendientes / fallidos</h2>
@@ -42,10 +42,11 @@
         <p id="stat-run-counts" class="muted">Última pasada: 0 actualizados · 0 fallos</p>
       </article>
       <article class="panel">
-        <h2>Ventana WebView</h2>
+        <h2>WebView manual</h2>
         <p id="stat-webview" class="value small">Cerrada</p>
         <p id="stat-webview-url" class="muted url-line" hidden></p>
-        <label class="check webview-opt"><input id="opt-auto-manual" type="checkbox" checked> Extraer al cambiar de página</label>
+        <label class="check webview-opt" title="Se aplica al abrir una ventana manual o paralela."><input id="opt-block-ads" type="checkbox" checked> Bloquear anuncios</label>
+        <label class="check webview-opt" title="Se aplica al WebView manual y a las ventanas paralelas."><input id="opt-auto-manual" type="checkbox" checked> Extraer al cambiar de página</label>
         <div class="mini-actions">
           <button id="btn-scrape-page" type="button" class="small" disabled>Extraer página actual</button>
           <button id="btn-close-webview" type="button" class="secondary small" disabled>Cerrar</button>
@@ -56,10 +57,19 @@
     <section class="panel">
       <div class="section-head">
         <div>
-          <h2>Proveedores (extracción secuencial por WebView)</h2>
-          <p class="muted">Todos los proveedores empiezan deshabilitados. Activá únicamente los que quieras extraer por WebView. Podés abrir su WebView visible antes o durante el proceso si el sitio requiere interacción.</p>
+          <h2>Proveedores</h2>
+          <p class="muted">En paralelo, cada proveedor usa su propio WebView y conserva su intervalo de peticiones.</p>
         </div>
         <div class="toolbar-controls">
+          <label class="check">
+            Extracción
+            <select id="opt-parallel">
+              <option value="1">En serie</option>
+              <option value="2">Hasta 2 en paralelo</option>
+              <option value="3">Hasta 3 en paralelo</option>
+              <option value="4">Hasta 4 en paralelo</option>
+            </select>
+          </label>
           <label class="check"><input id="opt-retry" type="checkbox"> Reintentar fallos pendientes</label>
           <label class="check"><input id="opt-pretty" type="checkbox"> JSON formateado</label>
           <button id="btn-clear" type="button" class="secondary">Vaciar catálogo local</button>

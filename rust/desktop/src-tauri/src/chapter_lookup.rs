@@ -101,11 +101,8 @@ pub(crate) fn same_edition(local: &CatalogItem, candidate: &CatalogItem) -> bool
             .replace(['-', ' '], "_")
             .to_ascii_lowercase()
     };
-    let a = local.metadata.get("releaseYear").and_then(Value::as_u64);
-    let b = candidate
-        .metadata
-        .get("releaseYear")
-        .and_then(Value::as_u64);
+    let a = local.release_year_number();
+    let b = candidate.release_year_number();
     local.media_type.eq_ignore_ascii_case(&candidate.media_type)
         && subtype(local) == subtype(candidate)
         && (a.is_none() || b.is_none() || a == b)
@@ -237,9 +234,14 @@ async fn find_site_sources(
             {
                 continue;
             }
+            let title = if site == "framextv" {
+                item.release_year_number().map_or(item.name.clone(), |year| format!("{} ({year})", item.name))
+            } else {
+                item.name
+            };
             found.push(UnitSource {
                 site: site.into(),
-                title: item.name,
+                title,
                 edition: candidate.edition,
             });
         }
@@ -343,6 +345,12 @@ pub async fn select_unit_source(
         return Err("La fuente no ofreció contenido para esta unidad.".into());
     }
     work(move || {
+        if choice.site == "framextv"
+            && store.provider_binding(&choice.site, &external).map_err(|e| e.to_string())?
+                .is_some_and(|bound| bound != id)
+        {
+            return Ok(());
+        }
         store
             .link_provider_edition(id, &local.key(), &choice.site, &external, fresh)
             .map(|_| ())

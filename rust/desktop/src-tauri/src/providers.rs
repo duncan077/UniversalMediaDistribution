@@ -457,7 +457,7 @@ pub async fn provider_interactive(
 ) -> CommandResult<Uuid> {
     let page = match site.as_str() {
         "capibaratraductor" => "https://capibaratraductor.com/",
-        "framextv" => "https://framextv.xyz/",
+        "framextv" => umd_providers::FRAMEX_WEB_BASE,
         _ => Site::parse(&site).ok_or("Proveedor desconocido.")?.base(),
     };
     let session = crate::ad_filter::open_filtered_player(

@@ -1,4 +1,4 @@
-! UMD offline network rules
+! UMD bundled network rules
 ||1dmp.io^
 ||2mdn.net^
 ||acscdn.com^
@@ -65,6 +65,7 @@
 ||onesignal.com^
 ||openx.net^
 ||outbrain.com^
+||paridaecockles.com^$script,domain=olympusxyz.com
 ||phncdn.com^
 ||pncloudfl.com^
 ||popads.net^

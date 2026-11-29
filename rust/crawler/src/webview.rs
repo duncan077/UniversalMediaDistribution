@@ -1,6 +1,13 @@
+use crate::{
+    ad_block,
+    store::{provider_for_url, LocalStore},
+};
 use base64::Engine as _;
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tauri::{webview::NewWindowResponse, AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -8,19 +15,52 @@ use tokio::sync::Mutex;
 use umd_providers::{ExternalFetcher, ExternalPage, ExternalRequest, Failure};
 use url::Url;
 
-pub const WEBVIEW_LABEL: &str = "provider-webview";
+const WEBVIEW_LABEL: &str = "provider-webview";
+const OLYMPUS_PROVIDER: &str = "olympusxyz";
+pub(crate) const NAVIGATION_CHANGED: &str = "navigation_changed";
 
-#[derive(Clone, Default)]
+fn allows_olympus_navigation(url: &Url) -> bool {
+    matches!(url.as_str(), "about:blank" | "about:srcdoc")
+        || (url.scheme() == "https"
+            && umd_core::public_url::web_url(url)
+            && (provider_for_url(url) == Some(OLYMPUS_PROVIDER)
+                || url.host_str() == Some("challenges.cloudflare.com")))
+}
+
+#[derive(Clone)]
 pub struct WebViewRunner {
+    label: Arc<str>,
     /// Serializes every WebView navigation and fetch so strictly one event runs at a time.
     lock: Arc<Mutex<()>>,
     /// Tracks the last URL opened programmatically so the manual-navigation watcher skips it.
     programmatic_url: Arc<std::sync::Mutex<Option<String>>>,
+    restrict_olympus_navigation: Arc<AtomicBool>,
 }
 
 impl WebViewRunner {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_label(WEBVIEW_LABEL)
+    }
+
+    pub(crate) fn for_provider(id: &str) -> Self {
+        Self::with_label(format!("{WEBVIEW_LABEL}-{id}"))
+    }
+
+    fn with_label(label: impl Into<Arc<str>>) -> Self {
+        Self {
+            label: label.into(),
+            lock: Arc::default(),
+            programmatic_url: Arc::default(),
+            restrict_olympus_navigation: Arc::default(),
+        }
+    }
+
+    pub(crate) fn focus(&self, app: &AppHandle) -> Result<(), String> {
+        let window = app
+            .get_webview_window(&self.label)
+            .ok_or_else(|| "El WebView de este proveedor todavía se está abriendo.".to_owned())?;
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())
     }
 
     fn set_programmatic_url(&self, url: &Url) {
@@ -43,13 +83,24 @@ impl WebViewRunner {
         }
     }
 
-    pub async fn open_provider(&self, app: &AppHandle, url: &Url, name: &str) -> Result<(), String> {
+    pub async fn open_provider(
+        &self,
+        app: &AppHandle,
+        url: &Url,
+        name: &str,
+        store: &LocalStore,
+    ) -> Result<(), String> {
         if url.scheme() != "https" || !umd_core::public_url::web_url(url) {
             return Err("Solo se permiten direcciones públicas HTTPS.".into());
         }
         let _guard = self.lock.lock().await;
         let title = format!("UMD WebView · {name}");
-        if let Some(existing) = app.get_webview_window(WEBVIEW_LABEL) {
+        let restrict_navigation = provider_for_url(url) == Some(OLYMPUS_PROVIDER);
+        if let Some(existing) = app.get_webview_window(&self.label) {
+            // The manual WebView can be reused for a different provider.
+            let previous = self
+                .restrict_olympus_navigation
+                .swap(restrict_navigation, Ordering::Relaxed);
             let _ = existing.set_title(&title);
             let _ = existing.show();
             let same_origin = existing
@@ -58,20 +109,49 @@ impl WebViewRunner {
                 .is_some_and(|current| current.origin() == url.origin());
             if !same_origin {
                 self.set_programmatic_url(url);
-                existing.navigate(url.clone()).map_err(|e| e.to_string())?;
+                if let Err(error) = existing.navigate(url.clone()) {
+                    self.restrict_olympus_navigation
+                        .store(previous, Ordering::Relaxed);
+                    self.clear_programmatic_url();
+                    return Err(error.to_string());
+                }
             }
             return Ok(());
         }
         self.set_programmatic_url(url);
-        let window = WebviewWindowBuilder::new(app, WEBVIEW_LABEL, WebviewUrl::External(url.clone()))
+        self.restrict_olympus_navigation
+            .store(restrict_navigation, Ordering::Relaxed);
+        let block_ads = store.block_webview_ads();
+        let initial = if block_ads { Url::parse("about:blank").expect("valid empty page") } else { url.clone() };
+        let mut builder = WebviewWindowBuilder::new(app, self.label.as_ref(), WebviewUrl::External(initial))
             .title(title)
             .inner_size(1120.0, 760.0)
+            .visible(!block_ads)
             .devtools(false)
             .disable_drag_drop_handler()
             .on_new_window(|_, _| NewWindowResponse::Deny)
-            .on_download(|_, _| false)
+            .on_download(|_, _| false);
+        if block_ads {
+            let restriction = Arc::clone(&self.restrict_olympus_navigation);
+            builder = builder
+                .on_navigation(move |url| {
+                    !restriction.load(Ordering::Relaxed) || allows_olympus_navigation(url)
+                })
+                .initialization_script_for_all_frames(umd_webview_filter::COSMETIC_SEED);
+        }
+        let window = builder
             .build()
             .map_err(|e| format!("No se pudo abrir la ventana WebView: {e}"))?;
+        if block_ads {
+            let result = async {
+                ad_block::attach(&window, url, &store.directory).await?;
+                window.navigate(url.clone()).map_err(|e| e.to_string())
+            }.await;
+            if let Err(error) = result {
+                let _ = window.destroy();
+                return Err(format!("No se pudo iniciar el bloqueo de anuncios: {error}"));
+            }
+        }
         let _ = window.show();
         Ok(())
     }
@@ -79,14 +159,14 @@ impl WebViewRunner {
     pub async fn close_provider(&self, app: &AppHandle) -> Result<(), String> {
         let _guard = self.lock.lock().await;
         self.clear_programmatic_url();
-        if let Some(window) = app.get_webview_window(WEBVIEW_LABEL) {
+        if let Some(window) = app.get_webview_window(&self.label) {
             window.destroy().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
     pub fn is_open(&self, app: &AppHandle) -> Option<String> {
-        let window = app.get_webview_window(WEBVIEW_LABEL)?;
+        let window = app.get_webview_window(&self.label)?;
         window
             .url()
             .ok()
@@ -95,7 +175,7 @@ impl WebViewRunner {
     }
 
     pub fn current_url(&self, app: &AppHandle) -> Option<Url> {
-        let window = app.get_webview_window(WEBVIEW_LABEL)?;
+        let window = app.get_webview_window(&self.label)?;
         window.url().ok()
     }
 
@@ -107,7 +187,7 @@ impl WebViewRunner {
         let _guard = self.lock.lock().await;
         let deadline = Instant::now() + max_wait;
         loop {
-            let Some(window) = app.get_webview_window(WEBVIEW_LABEL) else {
+            let Some(window) = app.get_webview_window(&self.label) else {
                 return Err("La ventana WebView no está abierta.".into());
             };
             if let Ok(raw) = eval_window(&window, "document.readyState".to_owned()).await {
@@ -126,7 +206,7 @@ impl WebViewRunner {
 
     pub async fn capture_page_snapshot(&self, app: &AppHandle) -> Result<(Url, String), String> {
         let _guard = self.lock.lock().await;
-        let Some(window) = app.get_webview_window(WEBVIEW_LABEL) else {
+        let Some(window) = app.get_webview_window(&self.label) else {
             return Err("La ventana WebView no está abierta.".into());
         };
         let fallback_url = window
@@ -145,7 +225,7 @@ impl WebViewRunner {
         let deadline = Instant::now() + max_wait;
         let expected_origin = expected.origin().ascii_serialization();
         loop {
-            let Some(window) = app.get_webview_window(WEBVIEW_LABEL) else {
+            let Some(window) = app.get_webview_window(&self.label) else {
                 return Err("Se cerró la ventana WebView del proveedor.".into());
             };
             if let Ok(raw) = eval_window(
@@ -203,8 +283,21 @@ impl WebViewRunner {
         // Strictly serialize one WebView fetch at a time.
         let _guard = self.lock.lock().await;
 
-        let Some(window) = app.get_webview_window(WEBVIEW_LABEL) else {
+        let Some(window) = app.get_webview_window(&self.label) else {
             return Err(failure("challenge_or_access_denied", None));
+        };
+
+        let parallel = self.label.as_ref() != WEBVIEW_LABEL;
+        let initial_url = if parallel { window.url().ok() } else { None };
+        let request_error = |error: Failure| {
+            if let Some(initial) = &initial_url {
+                if window.url().is_ok_and(|current| {
+                    normalize_url_key(&current) != normalize_url_key(initial)
+                }) {
+                    return failure(NAVIGATION_CHANGED, None);
+                }
+            }
+            error
         };
 
         let same_origin = req.url.origin() == session_origin.origin();
@@ -294,15 +387,17 @@ impl WebViewRunner {
 
         let started = eval_window(&window, start_script)
             .await
-            .map_err(|_| failure("network", None))?;
+            .map_err(|_| request_error(failure("network", None)))?;
         if started != "true" {
-            return Err(failure("network", None));
+            return Err(request_error(failure("network", None)));
         }
 
+        // Full navigation replaces the document and discards the in-flight fetch slot.
+        let missing_slot = if parallel { "'navigation_changed'" } else { "null" };
         let read_result = tokio::time::timeout(timeout, async {
             loop {
                 let poll_script = format!(
-                    "(()=>{{const s=window[{slot_json}];if(!s||!s.done)return null;return JSON.stringify({{ok:s.ok,status:s.status||0,url:s.url||'',retryAfter:s.retryAfter||null,len:s.bytes?s.bytes.length:0,error:s.error||''}});}})()"
+                    "(()=>{{const s=window[{slot_json}];if(!s)return {missing_slot};if(!s.done)return null;return JSON.stringify({{ok:s.ok,status:s.status||0,url:s.url||'',retryAfter:s.retryAfter||null,len:s.bytes?s.bytes.length:0,error:s.error||''}});}})()"
                 );
                 let raw = eval_window(&window, poll_script)
                     .await
@@ -310,6 +405,9 @@ impl WebViewRunner {
                 if raw == "null" {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     continue;
+                }
+                if raw == "\"navigation_changed\"" {
+                    return Err(failure(NAVIGATION_CHANGED, None));
                 }
                 let json_str: String =
                     serde_json::from_str(&raw).map_err(|_| failure("parse_or_storage_error", None))?;
@@ -364,7 +462,9 @@ impl WebViewRunner {
 
         let _ = eval_window(&window, format!("delete window[{slot_json}]")).await;
 
-        let mut page = read_result.map_err(|_| failure("timeout", None))??;
+        let mut page = read_result
+            .unwrap_or_else(|_| Err(failure("timeout", None)))
+            .map_err(request_error)?;
         // If the user is already viewing this exact page in the visible WebView and a
         // secondary fetch() was rejected with 401/403, read the already-loaded DOM HTML.
         if req.method == "GET" && matches!(page.status, 401 | 403) {
@@ -495,5 +595,50 @@ fn failure(kind: &'static str, status: Option<u16>) -> Failure {
         kind,
         retry: 0,
         status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn olympus_navigation_allows_catalog_and_verification_but_refuses_other_sites() {
+        for address in [
+            "https://olympusxyz.com/series/title",
+            "https://www.olympusxyz.com/catalog?pagina=2",
+            "https://challenges.cloudflare.com/widget",
+            "about:blank",
+        ] {
+            assert!(allows_olympus_navigation(&Url::parse(address).unwrap()), "{address}");
+        }
+        for address in [
+            "https://redirect.example/click",
+            "https://olympusxyz.com.example/click",
+            "http://olympusxyz.com/",
+            "https://olympusxyz.com@redirect.example/",
+        ] {
+            assert!(!allows_olympus_navigation(&Url::parse(address).unwrap()), "{address}");
+        }
+    }
+
+    #[test]
+    fn parallel_providers_use_separate_windows_and_navigation_state() {
+        let manual = WebViewRunner::new();
+        let first = WebViewRunner::for_provider("jkanime");
+        let second = WebViewRunner::for_provider("zonatmo");
+        let first_fetcher = first.clone();
+        let url = Url::parse("https://example.org/").unwrap();
+
+        let _busy = first.lock.try_lock().unwrap();
+        first.set_programmatic_url(&url);
+
+        assert_ne!(first.label, second.label);
+        assert_ne!(first.label, manual.label);
+        assert!(first_fetcher.lock.try_lock().is_err());
+        assert!(first_fetcher.is_programmatic_url(&url));
+        assert!(second.lock.try_lock().is_ok());
+        assert!(!second.is_programmatic_url(&url));
+        assert!(!manual.is_programmatic_url(&url));
     }
 }

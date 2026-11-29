@@ -236,7 +236,7 @@ impl Source {
                 .clone();
             if let Some(site) = Site::parse(id).filter(|s| {
                 base.as_str() == s.base()
-                    || (*s == Site::Framex && base.as_str() == "https://framextv.xyz/")
+                    || (*s == Site::Framex && umd_providers::is_framex_website_root(&base))
             }) {
                 let p = Provider::open_with_interval(site, Duration::from_secs(interval.into()))
                     .await

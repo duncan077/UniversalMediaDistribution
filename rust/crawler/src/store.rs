@@ -35,12 +35,14 @@ pub const PROVIDERS: &[(&str, &str)] = &[
     ("seriesflix", "Seriesflix"),
 ];
 
+pub(crate) const MAX_PARALLEL_WEBVIEWS: usize = 4;
+
 pub fn provider_base(id: &str) -> Option<&'static str> {
     if id == "capibaratraductor" {
         return Some("https://capibaratraductor.com/");
     }
     if id == "framextv" {
-        return Some("https://framextv.xyz/");
+        return Some(umd_providers::FRAMEX_WEB_BASE);
     }
     Site::parse(id).map(Site::base)
 }
@@ -184,6 +186,7 @@ impl LocalStore {
             tx.execute("INSERT OR IGNORE INTO providers(id) VALUES(?)", [id])
                 .map_err(|e| e.to_string())?;
         }
+        migrate_framex_titles(&tx).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
 
         Ok(Self {
@@ -399,12 +402,28 @@ impl LocalStore {
     }
 
     pub fn auto_scrape_manual(&self) -> bool {
+        self.setting_enabled("auto_scrape_manual")
+    }
+
+    pub fn set_auto_scrape_manual(&self, enabled: bool) -> Result<(), String> {
+        self.set_setting_enabled("auto_scrape_manual", enabled)
+    }
+
+    pub fn block_webview_ads(&self) -> bool {
+        self.setting_enabled("block_webview_ads")
+    }
+
+    pub fn set_block_webview_ads(&self, enabled: bool) -> Result<(), String> {
+        self.set_setting_enabled("block_webview_ads", enabled)
+    }
+
+    fn setting_enabled(&self, key: &str) -> bool {
         self.db()
             .ok()
             .and_then(|db| {
                 db.query_row(
-                    "SELECT value FROM settings WHERE key='auto_scrape_manual'",
-                    [],
+                    "SELECT value FROM settings WHERE key=?1",
+                    [key],
                     |r| r.get::<_, String>(0),
                 )
                 .ok()
@@ -412,46 +431,86 @@ impl LocalStore {
             .map_or(true, |v| v != "0" && v != "false")
     }
 
-    pub fn set_auto_scrape_manual(&self, enabled: bool) -> Result<(), String> {
+    fn set_setting_enabled(&self, key: &str, enabled: bool) -> Result<(), String> {
         self.db()?
             .execute(
-                "INSERT INTO settings(key, value) VALUES('auto_scrape_manual', ?1)
+                "INSERT INTO settings(key, value) VALUES(?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [if enabled { "1" } else { "0" }],
+                [key, if enabled { "1" } else { "0" }],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn upsert_manual_titles(&self, id: &str, items: &[Preview]) -> Result<usize, String> {
+    pub(crate) fn parallel_webviews(&self) -> usize {
+        self.db()
+            .ok()
+            .and_then(|db| {
+                db.query_row("SELECT value FROM settings WHERE key='parallel_webviews'", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .ok()
+            })
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|count| (1..=MAX_PARALLEL_WEBVIEWS).contains(count))
+            .unwrap_or(1)
+    }
+
+    pub(crate) fn set_parallel_webviews(&self, count: usize) -> Result<(), String> {
+        if !(1..=MAX_PARALLEL_WEBVIEWS).contains(&count) {
+            return Err(format!("Elegí entre 1 y {MAX_PARALLEL_WEBVIEWS} WebViews simultáneos."));
+        }
+        self.db()?
+            .execute(
+                "INSERT INTO settings(key, value) VALUES('parallel_webviews', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [count.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn upsert_manual_titles(
+        &self,
+        id: &str,
+        items: &[Preview],
+        active_run: Option<&str>,
+    ) -> Result<usize, String> {
         let mut db = self.db()?;
         let tx = db.transaction().map_err(|e| e.to_string())?;
+        // A running provider picks these before ordinary pending titles, whose due time starts at zero.
+        let due = if active_run.is_some() { -1 } else { 0 };
         let mut count = 0usize;
         for item in items {
             if item.external_id.is_empty() || item.external_id.len() > 8192 {
                 continue;
             }
-            tx.execute(
-                "INSERT INTO titles(provider, external, preview, due, failures, last_run) VALUES(?1,?2,?3,0,0,NULL)
+            count += tx.execute(
+                "INSERT INTO titles(provider, external, preview, due, failures, last_run) VALUES(?1,?2,?3,?4,0,NULL)
                  ON CONFLICT(provider, external) DO UPDATE SET
                    preview=excluded.preview,
-                   due=0,
+                   due=excluded.due,
                    failures=0,
-                   last_run=NULL",
+                   last_run=NULL
+                 WHERE ?5 IS NULL OR titles.last_run IS NOT ?5",
                 params![
                     id,
                     item.external_id,
-                    serde_json::to_string(&item.preview).map_err(|e| e.to_string())?
+                    serde_json::to_string(&item.preview).map_err(|e| e.to_string())?,
+                    due,
+                    active_run,
                 ],
             )
             .map_err(|e| e.to_string())?;
-            count += 1;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(count)
     }
 
-    pub fn providers_snapshot(&self, active_provider: Option<&str>) -> Result<Vec<ProviderRow>, String> {
+    pub fn providers_snapshot(
+        &self,
+        active_providers: &HashSet<String>,
+    ) -> Result<Vec<ProviderRow>, String> {
         let db = self.db()?;
         let ts = now();
         let mut stmt = db
@@ -481,7 +540,7 @@ impl LocalStore {
                     let loaded: i64 = r.get(10)?;
                     let due: i64 = r.get(11)?;
                     let failed_titles: i64 = r.get(12)?;
-                    let status = if active_provider == Some(id) {
+                    let status = if active_providers.contains(id) {
                         "running"
                     } else if !enabled {
                         "disabled"
@@ -577,6 +636,46 @@ impl LocalStore {
     }
 }
 
+fn migrate_framex_titles(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let legacy = {
+        let mut statement = tx.prepare(
+            "SELECT external FROM titles WHERE provider='framextv'
+             AND (external GLOB 'movie:*' OR external GLOB 'tv:*')",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut migrated = false;
+    for external in legacy {
+        let Some(canonical) = umd_providers::canonical_framex_id(&external) else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO titles(provider, external, preview, due, success, failures, last_run)
+             SELECT provider, ?2, preview, CASE WHEN success IS NULL THEN min(due,0) ELSE due END,
+                    success, CASE WHEN success IS NULL THEN 0 ELSE failures END, NULL
+             FROM titles WHERE provider='framextv' AND external=?1
+             ON CONFLICT(provider,external) DO UPDATE SET
+               preview=CASE WHEN titles.success IS NULL AND excluded.success IS NOT NULL THEN excluded.preview ELSE titles.preview END,
+               due=CASE WHEN titles.success IS NULL THEN excluded.due ELSE titles.due END,
+               success=coalesce(titles.success, excluded.success),
+               failures=CASE WHEN titles.success IS NULL THEN excluded.failures ELSE titles.failures END,
+               last_run=CASE WHEN titles.success IS NULL THEN NULL ELSE titles.last_run END",
+            params![external, canonical],
+        )?;
+        tx.execute("DELETE FROM titles WHERE provider='framextv' AND external=?1", [&external])?;
+        migrated = true;
+    }
+    if migrated {
+        tx.execute(
+            "UPDATE providers SET failures=0, kind=NULL, retry=NULL
+             WHERE id='framextv' AND kind='parse_or_storage_error'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn portable_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok();
     let (width, height) = reader()?.into_dimensions().ok()?;
@@ -623,13 +722,17 @@ mod tests {
         let dir = temp_dir("providers");
         let store = LocalStore::open(&dir).unwrap();
 
-        let snapshot = store.providers_snapshot(None).unwrap();
+        let snapshot = store.providers_snapshot(&HashSet::new()).unwrap();
         assert_eq!(snapshot.len(), PROVIDERS.len());
         assert!(snapshot.iter().all(|p| !p.enabled && p.status == "disabled"));
         assert!(store.enabled_providers(None).unwrap().is_empty());
 
         store.update_provider("jkanime", true, 3, 2).unwrap();
         store.update_provider("zonatmo", true, 4, 1).unwrap();
+
+        let active = HashSet::from(["jkanime".to_owned(), "zonatmo".to_owned()]);
+        let snapshot = store.providers_snapshot(&active).unwrap();
+        assert!(snapshot.iter().all(|p| (p.status == "running") == active.contains(&p.id)));
 
         assert_eq!(
             store.enabled_providers(None).unwrap(),
@@ -641,6 +744,102 @@ mod tests {
             vec!["jkanime".to_owned()]
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_webviews_defaults_to_serial_and_persists_a_valid_limit() {
+        let dir = temp_dir("parallel-webviews");
+        let store = LocalStore::open(&dir).unwrap();
+        assert_eq!(store.parallel_webviews(), 1);
+
+        store.set_parallel_webviews(3).unwrap();
+        assert!(store.set_parallel_webviews(0).is_err());
+        assert!(store.set_parallel_webviews(MAX_PARALLEL_WEBVIEWS + 1).is_err());
+        drop(store);
+
+        let store = LocalStore::open(&dir).unwrap();
+        assert_eq!(store.parallel_webviews(), 3);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ad_blocking_is_enabled_by_default_and_can_be_turned_off() {
+        let dir = temp_dir("ad-blocking");
+        let store = LocalStore::open(&dir).unwrap();
+        assert!(store.block_webview_ads());
+        store.set_block_webview_ads(false).unwrap();
+        assert!(store.auto_scrape_manual());
+        drop(store);
+
+        let store = LocalStore::open(&dir).unwrap();
+        assert!(!store.block_webview_ads());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retries_legacy_framex_ids_and_keeps_completed_canonical_rows() {
+        let dir = temp_dir("framex-legacy-ids");
+        let store = LocalStore::open(&dir).unwrap();
+        let future = now() + 600;
+        {
+            let db = store.db().unwrap();
+            db.execute(
+                "INSERT INTO titles(provider,external,preview,due,success,failures,last_run) VALUES
+                   ('framextv','movie:550','{}',?1,NULL,3,'previous'),
+                   ('framextv','tv:1399','{}',?1,NULL,1,'previous'),
+                   ('framextv','tv/1399','{}',?1,?2,0,'previous'),
+                   ('jkanime','movie:550','{}',?1,NULL,3,'previous')",
+                params![future, now()],
+            ).unwrap();
+            db.execute(
+                "UPDATE providers SET failures=3, kind='parse_or_storage_error', retry=?1 WHERE id='framextv'",
+                [future],
+            ).unwrap();
+        }
+        drop(store);
+
+        let store = LocalStore::open(&dir).unwrap();
+        assert_eq!(store.next_due_title("framextv", "retry", false).unwrap().unwrap().external_id, "movie/550");
+        let db = store.db().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM titles", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+        assert!(db.query_row(
+            "SELECT success IS NOT NULL AND due=?1 FROM titles WHERE provider='framextv' AND external='tv/1399'",
+            [future], |r| r.get::<_, bool>(0),
+        ).unwrap());
+        assert!(db.query_row("SELECT retry IS NULL FROM providers WHERE id='framextv'", [], |r| r.get::<_, bool>(0)).unwrap());
+        drop(db);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visited_pages_have_priority_in_their_own_provider_queue() {
+        let dir = temp_dir("parallel-navigation");
+        let store = LocalStore::open(&dir).unwrap();
+        let preview = |id: &str| Preview {
+            external_id: id.to_owned(),
+            preview: serde_json::json!({ "name": id }),
+        };
+
+        let run = "current-run";
+        store.upsert_manual_titles("jkanime", &[preview("first")], None).unwrap();
+        store.upsert_manual_titles("jkanime", &[preview("visited")], Some(run)).unwrap();
+        store.upsert_manual_titles("zonatmo", &[preview("other-provider")], Some(run)).unwrap();
+        let next = |provider| store.next_due_title(provider, run, false).unwrap().unwrap().external_id;
+        assert_eq!(next("jkanime"), "visited");
+        assert_eq!(next("zonatmo"), "other-provider");
+
+        store.db().unwrap().execute(
+            "UPDATE titles SET last_run=?1, due=?2 WHERE provider='jkanime' AND external='visited'",
+            params![run, now() + 60],
+        ).unwrap();
+        assert_eq!(store.upsert_manual_titles("jkanime", &[preview("visited")], Some(run)).unwrap(), 0);
+        assert_eq!(next("jkanime"), "first");
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

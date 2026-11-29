@@ -315,6 +315,18 @@ impl CatalogItem {
         Ok(id)
     }
 
+    pub fn release_year_number(&self) -> Option<i32> {
+        self.metadata
+            .get("releaseYear")
+            .and_then(Value::as_i64)
+            .and_then(|year| i32::try_from(year).ok())
+            .filter(|year| (1800..=2200).contains(year))
+            .or_else(|| {
+                self.metadata.get("releaseDate")?.as_str()?.get(..4)?
+                    .parse::<i32>().ok().filter(|year| (1800..=2200).contains(year))
+            })
+    }
+
     pub fn search_text(&self) -> String {
         // Search all descriptive fields while keeping media payloads opaque.
         let fields = [

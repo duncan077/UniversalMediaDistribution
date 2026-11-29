@@ -1906,7 +1906,8 @@ async function play(
           playback.attempted.add(i);
           try {
             const next = choice.embed || choice.external ? await invoke<VideoResolution>("resolve_video", {
-              address: choice.url, provider: choice.provider, webFallback: !automatic && entry.target !== null,
+              address: choice.url, provider: choice.provider,
+              webFallback: entry.target !== null && (!automatic || choice.provider === "framextv" && choice.external === true),
             }) : choice;
             if ("providerPlayer" in next) {
               if (entry.target && dialog.open) {
@@ -2042,8 +2043,9 @@ async function play(
       }
     }
     const media = node(kind);
+    const startImmediately = tvHls || framex;
     media.controls = kind === "audio";
-    media.autoplay = Boolean(tvHls && detached !== true);
+    media.autoplay = startImmediately && detached !== true;
     if (media instanceof HTMLVideoElement) media.playsInline = true;
     const remote = (media as HTMLVideoElement & {remote?:{prompt:()=>Promise<void>}}).remote;
     const castMenu = node("details",undefined,"native-cast");
@@ -2082,7 +2084,7 @@ async function play(
       } else {
         start();
       }
-      if (detached !== true && (detached === false || shouldResume || tvHls)) void media.play().catch(() => {});
+      if (detached !== true && (detached === false || shouldResume || startImmediately)) void media.play().catch(() => {});
     }, { once: true });
     media.addEventListener("timeupdate", () => { if (Date.now() - lastSave > 10_000) { lastSave = Date.now(); save(); } });
     media.addEventListener("pause", save);

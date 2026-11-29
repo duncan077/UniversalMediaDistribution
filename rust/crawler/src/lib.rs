@@ -1,3 +1,4 @@
+mod ad_block;
 mod engine;
 mod store;
 mod webview;
@@ -21,6 +22,8 @@ struct Snapshot {
     webview_host: Option<String>,
     webview_url: Option<String>,
     auto_scrape_manual: bool,
+    block_webview_ads: bool,
+    parallel_webviews: usize,
     live: LiveStatus,
     providers: Vec<ProviderRow>,
     events: Vec<EventRow>,
@@ -42,13 +45,20 @@ async fn crawler_snapshot(app: AppHandle, engine: State<'_, CrawlEngine>) -> Com
     let webview_host = engine.webview.is_open(&app);
     let webview_url = engine.webview.current_url(&app).map(|u| u.to_string());
     let store = engine.store.clone();
-    let active = live.active_provider.clone();
+    let active = live
+        .active_providers
+        .keys()
+        .chain(live.active_provider.iter())
+        .cloned()
+        .collect();
     let data_dir = store.directory.to_string_lossy().into_owned();
     tokio::task::spawn_blocking(move || {
         let (catalog_titles, catalog_revision, catalog_updated_at) =
             store.catalog.crawl_summary().map_err(|e| e.to_string())?;
         let auto_scrape_manual = store.auto_scrape_manual();
-        let providers = store.providers_snapshot(active.as_deref())?;
+        let block_webview_ads = store.block_webview_ads();
+        let parallel_webviews = store.parallel_webviews();
+        let providers = store.providers_snapshot(&active)?;
         let events = store.recent_events(120)?;
         Ok(Snapshot {
             catalog_titles,
@@ -58,6 +68,8 @@ async fn crawler_snapshot(app: AppHandle, engine: State<'_, CrawlEngine>) -> Com
             webview_host,
             webview_url,
             auto_scrape_manual,
+            block_webview_ads,
+            parallel_webviews,
             live,
             providers,
             events,
@@ -74,6 +86,25 @@ async fn crawler_set_auto_scrape_manual(
 ) -> CommandResult<()> {
     let store = engine.store.clone();
     tokio::task::spawn_blocking(move || store.set_auto_scrape_manual(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn crawler_set_block_webview_ads(engine: State<'_, CrawlEngine>, enabled: bool) -> CommandResult<()> {
+    let store = engine.store.clone();
+    tokio::task::spawn_blocking(move || store.set_block_webview_ads(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn crawler_set_parallel_webviews(
+    engine: State<'_, CrawlEngine>,
+    count: usize,
+) -> CommandResult<()> {
+    let store = engine.store.clone();
+    tokio::task::spawn_blocking(move || store.set_parallel_webviews(count))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -109,9 +140,12 @@ async fn crawler_open_webview(
     provider_id: String,
 ) -> CommandResult<()> {
     let base = provider_base(&provider_id).ok_or_else(|| "Proveedor desconocido.".to_owned())?;
+    if let Some(focused) = engine.focus_parallel_webview(&app, &provider_id) {
+        return focused;
+    }
     let url = Url::parse(base).map_err(|e| e.to_string())?;
     let name = provider_name(&provider_id);
-    engine.webview.open_provider(&app, &url, name).await?;
+    engine.webview.open_provider(&app, &url, name, &engine.store).await?;
     engine.store.log(
         Some(&provider_id),
         "webview",
@@ -285,6 +319,8 @@ pub fn run() {
             crawler_snapshot,
             crawler_set_provider,
             crawler_set_auto_scrape_manual,
+            crawler_set_block_webview_ads,
+            crawler_set_parallel_webviews,
             crawler_scrape_current_page,
             crawler_open_webview,
             crawler_close_webview,

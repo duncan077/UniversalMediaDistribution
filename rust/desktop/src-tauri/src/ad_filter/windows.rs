@@ -7,10 +7,9 @@ use tauri::{
 };
 use uuid::Uuid;
 use webview2_com::{
-    take_pwstr, Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler,
-    WebResourceRequestedEventHandler,
+    Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler,
 };
-use windows_core::{w, Interface, PWSTR};
+use windows_core::Interface;
 use wry::{
     dpi::{LogicalPosition, LogicalSize},
     WebView, WebViewBuilder, WebViewExtWindows,
@@ -18,24 +17,6 @@ use wry::{
 
 thread_local! {
     static PLAYERS: RefCell<HashMap<Uuid, WebView>> = RefCell::new(HashMap::new());
-}
-
-fn resource_type(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
-    match context {
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK => {
-            "media"
-        }
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "subdocument",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
-        | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => "xmlhttprequest",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
-        _ => "other",
-    }
 }
 
 fn attach(
@@ -79,55 +60,15 @@ fn attach(
                 &mut 0,
             )?;
         }
-        if let Ok(all_frames) = core.cast::<ICoreWebView2_22>() {
-            all_frames.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                w!("*"),
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-            )?;
-        } else {
-            core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
-        }
-        let refuse = environment.CreateWebResourceResponse(
-            None,
-            403,
-            w!("Blocked"),
-            w!("Cache-Control: no-store"),
-        )?;
-        core.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                let req = args.Request()?;
-                let mut ptr = PWSTR::null();
-                req.Uri(&mut ptr)?;
-                let address = take_pwstr(ptr);
-                let mut method = PWSTR::null();
-                req.Method(&mut method)?;
-                let method = take_pwstr(method);
-                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER;
-                args.ResourceContext(&mut context)?;
-                let mut referer = PWSTR::null();
-                if let Ok(headers) = req.Headers() {
-                    let _ = headers.GetHeader(w!("Referer"), &mut referer);
-                }
-                let referer = take_pwstr(referer);
-                let page = if referer.is_empty() {
-                    provider
-                        .as_ref()
-                        .map_or("https://tauri.localhost", Url::as_str)
-                } else {
-                    &referer
-                };
-                let private_resource = provider.is_some() && !super::provider_resource(&address);
-                if private_resource || blocked(&address, page, resource_type(context), &method) {
-                    args.SetResponse(&refuse)?;
-                }
-                Ok(())
-            })),
-            &mut 0,
-        )?;
+        umd_webview_filter::windows::install(&core, &environment, move |address, referer, kind, method| {
+            let page = if referer.is_empty() {
+                provider.as_ref().map_or("https://tauri.localhost", Url::as_str)
+            } else {
+                referer
+            };
+            let private_resource = provider.is_some() && !super::provider_resource(address);
+            private_resource || blocked(address, page, kind, method)
+        })?;
     }
     Ok(())
 }

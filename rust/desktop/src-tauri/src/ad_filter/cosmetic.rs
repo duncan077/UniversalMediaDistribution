@@ -20,7 +20,7 @@ const SCRIPTLETS: &[&str] = &[
 ];
 const LIBRARY: &str = include_str!("scriptlets.js");
 const RUNTIME: &str = include_str!("runtime.js");
-const SEED: &str = include_str!("../../player-assets/player-ad-slots.js");
+const SEED: &str = umd_webview_filter::COSMETIC_SEED;
 
 #[derive(Default)]
 pub(super) struct Rules {

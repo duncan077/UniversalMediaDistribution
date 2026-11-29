@@ -157,34 +157,35 @@ fn link_thumb(base: &Url, a: &dom_query::Selection<'_>) -> Option<String> {
 }
 
 fn framex_id_from_url(url: &Url) -> Option<String> {
-    let parts: Vec<_> = url.path().trim_matches('/').split('/').collect();
-    if parts.len() >= 2 {
-        let kind = match parts[0] {
-            "movie" | "pelicula" => Some("movie"),
-            "tv" | "serie" | "series" => Some("tv"),
-            _ => None,
-        };
-        if let (Some(kind), Ok(id)) = (kind, parts[1].parse::<u64>()) {
-            if id > 0 {
-                return Some(format!("{kind}:{id}"));
-            }
+    if Site::from_host(url.host_str()?) != Some(Site::Framex) {
+        return None;
+    }
+    let mut parts = url.path().trim_matches('/').split('/');
+    let mut route = parts.next()?;
+    if route == "embed" {
+        route = parts.next()?;
+    }
+    let kind = match route {
+        "movie" | "pelicula" => Some("movie"),
+        "tv" | "serie" | "series" => Some("tv"),
+        _ => None,
+    };
+    if let Some((kind, id)) = kind.zip(parts.next()) {
+        if let Some(external) = canonical_framex_id(&format!("{kind}/{id}")) {
+            return Some(external);
         }
     }
     let mut id = None;
     let mut kind = None;
     for (k, v) in url.query_pairs() {
         if k == "id" {
-            if let Ok(n) = v.parse::<u64>() {
-                if n > 0 {
-                    id = Some(n);
-                }
-            }
+            id = Some(v.into_owned());
         } else if k == "type" && matches!(v.as_ref(), "movie" | "tv") {
             kind = Some(v.into_owned());
         }
     }
     match (kind, id) {
-        (Some(k), Some(n)) => Some(format!("{k}:{n}")),
+        (Some(k), Some(n)) => canonical_framex_id(&format!("{k}/{n}")),
         _ => None,
     }
 }
@@ -375,7 +376,7 @@ pub(crate) fn inspect_html(site: Site, base: &Url, url: &Url, html: &str) -> Scr
         }
         Site::Framex => {
             if let Some(ext_id) = framex_id_from_url(url) {
-                let sub = if ext_id.starts_with("movie:") {
+                let sub = if ext_id.starts_with("movie/") {
                     "movie"
                 } else {
                     "series"
@@ -395,7 +396,7 @@ pub(crate) fn inspect_html(site: Site, base: &Url, url: &Url, html: &str) -> Scr
             out.listed = dedup(doc.select("a[href]").iter().filter_map(|a| {
                 let href = base.join(&a.attr("href")?).ok()?;
                 let ext_id = framex_id_from_url(&href)?;
-                let sub = if ext_id.starts_with("movie:") {
+                let sub = if ext_id.starts_with("movie/") {
                     "movie"
                 } else {
                     "series"
@@ -495,6 +496,23 @@ mod tests {
         assert_eq!(Site::from_host("animeav1.com"), Some(Site::AnimeAv1));
         assert_eq!(Site::from_host("framextv.xyz"), Some(Site::Framex));
         assert_eq!(Site::from_host("example.com"), None);
+    }
+
+    #[test]
+    fn framex_webview_uses_the_same_ids_as_the_api() {
+        let base = Url::parse(FRAMEX_WEB_BASE).unwrap();
+        let url = base.join("embed/movie/550").unwrap();
+        let page = inspect_html(
+            Site::Framex,
+            &base,
+            &url,
+            "<h1>Movie</h1><a href='/tv/1399'>Series</a><a href='https://other.example/movie/9'>External</a>",
+        );
+        let title = page.title.unwrap();
+        assert_eq!(title.external_id, "movie/550");
+        assert_eq!(title.preview["subtype"], "movie");
+        assert_eq!(page.listed.len(), 1);
+        assert_eq!(page.listed[0].external_id, "tv/1399");
     }
 
     #[test]

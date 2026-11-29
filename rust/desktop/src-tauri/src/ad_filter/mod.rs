@@ -24,7 +24,7 @@ pub mod playback;
 #[cfg(windows)]
 mod windows;
 
-const SEED: &str = include_str!("seed.txt");
+const SEED: &str = umd_webview_filter::NETWORK_SEED;
 const LISTS: &[(&str, &str)] = &[
     ("easylist", "https://easylist.to/easylist/easylist.txt"),
     (
@@ -552,6 +552,7 @@ pub async fn open_filtered_player(
         .ok()
         .filter(|u| u.scheme() == "https" && umd_core::public_url::web_url(u))
         .ok_or("Ingresá una dirección pública HTTPS.")?;
+    let url = umd_providers::canonical_framex_website_url(&url).unwrap_or(url);
     let url = if bounds.is_some() {
         crate::streams::provider_web_address(url).await?
     } else {

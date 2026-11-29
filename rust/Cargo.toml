@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "providers", "server", "crawler", "desktop/src-tauri"]
+members = ["core", "providers", "server", "crawler", "desktop/src-tauri", "webview-filter"]
 default-members = ["core", "providers", "server"]
 resolver = "2"
 
@@ -15,6 +15,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 umd-core = { path = "core" }
+umd-webview-filter = { path = "webview-filter" }
 
 # Release builds favour one well-optimised binary over compile time. Unwinding
 # stays on: the server turns a panicking request into a 500, and a panicking

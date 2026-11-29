@@ -1,4 +1,4 @@
-// Only installed in the isolated provider player.
+// Hide ad slots in provider WebViews.
 (() => {
   function apply() {
     const style = document.createElement("style");

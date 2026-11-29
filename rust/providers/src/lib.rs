@@ -10,6 +10,10 @@ pub use manga::Manga;
 mod cinema;
 pub use cinema::Cinema;
 mod framex;
+pub use framex::{
+    canonical_framex_embed_url, canonical_framex_id, canonical_framex_website_url,
+    is_framex_website_root, FRAMEX_WEB_BASE,
+};
 mod indexed;
 mod manual;
 pub use manual::ScrapedPage;
@@ -380,7 +384,7 @@ impl Provider {
                     .host_str()
                     .is_some_and(|h| h.starts_with("api.framextv."))
             {
-                "https://framextv.xyz".into()
+                FRAMEX_WEB_BASE.trim_end_matches('/').into()
             } else {
                 self.base.origin().ascii_serialization()
             };

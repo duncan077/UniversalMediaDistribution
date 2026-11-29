@@ -46,7 +46,7 @@ p { margin: 0; line-height: 1.48; }
   align-items: center;
   gap: 8px;
 }
-button, input { font: inherit; color: inherit; }
+button, input, select { font: inherit; color: inherit; }
 button {
   min-height: 36px;
   padding: 6px 14px;
@@ -77,14 +77,15 @@ button.danger {
 }
 button.danger:hover:not(:disabled) { background: #5e2c39; }
 button.small { min-height: 30px; padding: 4px 10px; font-size: 12px; }
-input[type="number"] {
-  width: 68px;
+input[type="number"], select {
   min-height: 32px;
   padding: 4px 8px;
   background: var(--panel-alt);
   border: 1px solid var(--line);
   border-radius: 7px;
 }
+input[type="number"] { width: 68px; }
+select:disabled { opacity: 0.6; }
 input[type="checkbox"] {
   width: 17px;
   height: 17px;

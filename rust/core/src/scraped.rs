@@ -495,6 +495,16 @@ impl CatalogStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    pub fn provider_binding(&self, provider: &str, external: &str) -> Result<Option<Uuid>> {
+        let db = self.0.lock().map_err(|_| Error::Lock)?;
+        let id: Option<String> = db.query_row(
+            "SELECT item_id FROM rust_crawl_bindings WHERE provider=?1 AND external=?2",
+            params![provider, external],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(id.as_deref().and_then(|value| Uuid::parse_str(value).ok()))
+    }
     /// Merge updated metadata, chapters, seasons, and artwork from a connected server
     /// into a local catalog entry without discarding local sources, provider links, or
     /// existing artwork when the server response omits them.

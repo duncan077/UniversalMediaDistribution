@@ -1,18 +1,21 @@
 use crate::{
     store::{now, provider_base, provider_for_url, provider_name, LocalStore, Preview},
-    webview::{normalize_url_key, WebViewRunner},
+    webview::{normalize_url_key, WebViewRunner, NAVIGATION_CHANGED},
 };
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::AppHandle;
-use tokio::sync::watch;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinSet,
+};
 use umd_core::{capibara, CatalogItem, CatalogThumbnailUrls, MAX_DOCUMENT_BYTES};
 use umd_providers::{Entry, ExternalRequest, Failure, Provider, Site};
 use url::Url;
@@ -24,17 +27,64 @@ struct ManualJob {
     entries: Vec<Preview>,
 }
 
+const NAVIGATION_POLL_INTERVAL: Duration = Duration::from_millis(650);
+const NAVIGATION_SETTLE_TIME: Duration = Duration::from_millis(900);
+
+#[derive(Default)]
+struct PageNavigation {
+    current: Option<(String, Instant)>,
+    handled: bool,
+}
+
+impl PageNavigation {
+    fn ready(&mut self, key: Option<String>, now: Instant) -> bool {
+        let Some(key) = key else {
+            *self = Self::default();
+            return false;
+        };
+        if let Some((current, since)) = &self.current {
+            if current == &key {
+                let ready = !self.handled && now.duration_since(*since) >= NAVIGATION_SETTLE_TIME;
+                self.handled |= ready;
+                return ready;
+            }
+        }
+        self.current = Some((key, now));
+        self.handled = false;
+        false
+    }
+}
+
+struct VisitedPage {
+    url: Url,
+    html: String,
+}
+
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveStatus {
     pub running: bool,
     pub active_provider: Option<String>,
     pub active_provider_name: Option<String>,
+    pub active_providers: BTreeMap<String, ProviderProgress>,
     pub stage: Option<String>,
     pub current_item: Option<String>,
     pub updated_in_run: u64,
     pub failures_in_run: u64,
     pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderProgress {
+    pub stage: String,
+    pub current_item: Option<String>,
+}
+
+struct ProviderRun<'a> {
+    id: &'a str,
+    webview: &'a WebViewRunner,
+    parallel: bool,
 }
 
 #[derive(Clone)]
@@ -70,9 +120,45 @@ impl CrawlEngine {
         }
     }
 
+    pub(crate) fn focus_parallel_webview(
+        &self,
+        app: &AppHandle,
+        id: &str,
+    ) -> Option<Result<(), String>> {
+        let active = self.status.lock().ok()?.active_providers.contains_key(id);
+        active.then(|| WebViewRunner::for_provider(id).focus(app))
+    }
+
+    fn provider_progress(
+        &self,
+        run: &ProviderRun<'_>,
+        stage: &str,
+        item: Option<String>,
+        message: String,
+    ) {
+        self.set_status(|status| {
+            if run.parallel {
+                status.active_providers.insert(
+                    run.id.to_owned(),
+                    ProviderProgress {
+                        stage: stage.to_owned(),
+                        current_item: item,
+                    },
+                );
+            } else {
+                status.active_provider = Some(run.id.to_owned());
+                status.active_provider_name = Some(provider_name(run.id).to_owned());
+                status.stage = Some(stage.to_owned());
+                status.current_item = item;
+                status.message = message;
+            }
+        });
+    }
+
     async fn capture_thumbnail(
         &self,
         app: &AppHandle,
+        webview: &WebViewRunner,
         item: &CatalogItem,
         next_request: &mut tokio::time::Instant,
         interval: Duration,
@@ -88,10 +174,10 @@ impl CrawlEngine {
         if self.store.has_thumbnail(&key) != Ok(false) || !wait_or_stop(*next_request, stop).await {
             return;
         }
-        let Some(origin) = self.webview.current_url(app) else {
+        let Some(origin) = webview.current_url(app) else {
             return;
         };
-        let page = self.webview.fetch_with_timeout(
+        let page = webview.fetch_with_timeout(
             app,
             &origin,
             ExternalRequest {
@@ -127,42 +213,12 @@ impl CrawlEngine {
     pub fn start_webview_watcher(&self, app: AppHandle) {
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
-            let mut last_seen_key: Option<String> = None;
-            let mut last_seen_since = Instant::now();
-            let mut last_handled_key: Option<String> = None;
+            let mut navigation = PageNavigation::default();
             loop {
-                tokio::time::sleep(Duration::from_millis(650)).await;
-                let Some(url) = engine.webview.current_url(&app) else {
-                    last_seen_key = None;
-                    last_handled_key = None;
+                tokio::time::sleep(NAVIGATION_POLL_INTERVAL).await;
+                let Some(url) = engine.visited_url(&app, &engine.webview, &mut navigation) else {
                     continue;
                 };
-                if url.scheme() != "https" || !umd_core::public_url::web_url(&url) {
-                    continue;
-                }
-                let key = normalize_url_key(&url);
-                if last_seen_key.as_deref() != Some(key.as_str()) {
-                    last_seen_key = Some(key);
-                    last_seen_since = Instant::now();
-                    continue;
-                }
-                if last_seen_since.elapsed() < Duration::from_millis(900) {
-                    continue;
-                }
-                if last_handled_key.as_deref() == Some(key.as_str()) {
-                    continue;
-                }
-                if engine.webview.is_programmatic_url(&url) {
-                    last_handled_key = Some(key);
-                    continue;
-                }
-                // User navigated away from the initial programmatic URL.
-                engine.webview.clear_programmatic_url();
-                last_handled_key = Some(key);
-
-                if !engine.store.auto_scrape_manual() {
-                    continue;
-                }
                 let Some(provider_id) = provider_for_url(&url) else {
                     continue;
                 };
@@ -196,6 +252,62 @@ impl CrawlEngine {
                 });
             }
         });
+    }
+
+    fn visited_url(
+        &self,
+        app: &AppHandle,
+        webview: &WebViewRunner,
+        navigation: &mut PageNavigation,
+    ) -> Option<Url> {
+        let url = webview
+            .current_url(app)
+            .filter(|url| url.scheme() == "https" && umd_core::public_url::web_url(url));
+        if !navigation.ready(url.as_ref().map(normalize_url_key), Instant::now()) {
+            return None;
+        }
+        let url = url?;
+        if webview.is_programmatic_url(&url) {
+            return None;
+        }
+        webview.clear_programmatic_url();
+        self.store.auto_scrape_manual().then_some(url)
+    }
+
+    async fn watch_provider_pages(
+        &self,
+        app: &AppHandle,
+        run: &ProviderRun<'_>,
+        pages: mpsc::Sender<VisitedPage>,
+    ) {
+        let mut navigation = PageNavigation::default();
+        while !pages.is_closed() {
+            tokio::time::sleep(NAVIGATION_POLL_INTERVAL).await;
+            let Some(expected) = self.visited_url(app, run.webview, &mut navigation) else {
+                continue;
+            };
+            if provider_for_url(&expected) != Some(run.id) {
+                continue;
+            }
+            let snapshot = async {
+                run.webview
+                    .wait_document_complete(app, Duration::from_secs(6))
+                    .await?;
+                run.webview.capture_page_snapshot(app).await
+            }
+            .await;
+            match snapshot {
+                Ok((url, html)) if normalize_url_key(&url) == normalize_url_key(&expected) => {
+                    if pages.send(VisitedPage { url, html }).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {} // The next poll will handle the new page.
+                Err(error) => self.store.log(
+                    Some(run.id), "manual", "warning", "failed", &error, None,
+                ),
+            }
+        }
     }
 
     pub async fn scrape_current_page(&self, app: AppHandle) -> Result<String, String> {
@@ -251,7 +363,7 @@ impl CrawlEngine {
             return Ok(msg);
         }
 
-        let saved = self.store.upsert_manual_titles(provider_id, &entries)?;
+        let saved = self.store.upsert_manual_titles(provider_id, &entries, None)?;
         let msg = if saved == 1 {
             let title = entries[0]
                 .preview
@@ -289,7 +401,6 @@ impl CrawlEngine {
         }
         let (tx, rx) = watch::channel(false);
         *stop_slot = Some(tx);
-        drop(stop_slot);
 
         self.set_status(|s| {
             s.running = true;
@@ -298,6 +409,7 @@ impl CrawlEngine {
             s.failures_in_run = 0;
             s.message = "Extrayendo página visitada en WebView…".into();
         });
+        drop(stop_slot);
 
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -378,7 +490,10 @@ impl CrawlEngine {
 
                 match detail_res {
                     Ok(item) => {
-                        self.capture_thumbnail(&app, &item, &mut next_request, distance, &mut stop_rx).await;
+                        self.capture_thumbnail(
+                            &app, &self.webview, &item, &mut next_request, distance, &mut stop_rx,
+                        )
+                        .await;
                         let catalog = self.store.catalog.clone();
                         let provider_id = job.provider_id.clone();
                         let external_id = entry.external_id.clone();
@@ -444,34 +559,9 @@ impl CrawlEngine {
             }
         }
 
-        let cancelled = *stop_rx.borrow();
-        if let Ok(mut slot) = self.stop_tx.lock() {
-            *slot = None;
-        }
-        let has_more = self
-            .manual_queue
-            .lock()
-            .ok()
-            .is_some_and(|q| !q.is_empty());
-        if !cancelled && has_more {
-            self.ensure_manual_worker(app);
-            return;
-        }
-        self.set_status(|s| {
-            s.running = false;
-            s.active_provider = None;
-            s.active_provider_name = None;
-            s.stage = None;
-            s.current_item = None;
-            s.message = if cancelled {
-                "Extracción manual detenida.".into()
-            } else {
-                format!(
-                    "Página manual completada: {} títulos actualizados, {} fallos.",
-                    s.updated_in_run, s.failures_in_run
-                )
-            };
-        });
+        self.finish_run(
+            app, &stop_rx, "Extracción manual detenida.", "Página manual completada",
+        );
     }
 
     pub fn start(
@@ -488,6 +578,7 @@ impl CrawlEngine {
                 "No hay ningún proveedor habilitado para extraer por WebView.".into()
             });
         }
+        let parallelism = self.store.parallel_webviews().min(targets.len());
         let mut stop_slot = self
             .stop_tx
             .lock()
@@ -497,31 +588,28 @@ impl CrawlEngine {
         }
         let (tx, rx) = watch::channel(false);
         *stop_slot = Some(tx);
-        drop(stop_slot);
 
         self.set_status(|s| {
             s.running = true;
             s.active_provider = None;
             s.active_provider_name = None;
+            s.active_providers.clear();
             s.stage = Some("starting".into());
             s.current_item = None;
             s.updated_in_run = 0;
             s.failures_in_run = 0;
-            s.message = format!(
-                "Iniciando extracción secuencial de {} {}.",
-                targets.len(),
-                if targets.len() == 1 {
-                    "proveedor"
-                } else {
-                    "proveedores"
-                }
-            );
+            s.message = if parallelism > 1 {
+                format!("Extrayendo {} proveedores, hasta {parallelism} en paralelo.", targets.len())
+            } else {
+                "Iniciando extracción en serie…".into()
+            };
         });
+        drop(stop_slot);
 
         let engine = self.clone();
         let queue = targets.clone();
         tauri::async_runtime::spawn(async move {
-            engine.run_sequence(app, queue, retry_failures, rx).await;
+            engine.run_sequence(app, queue, retry_failures, parallelism, rx).await;
         });
         Ok(targets)
     }
@@ -531,6 +619,7 @@ impl CrawlEngine {
         app: AppHandle,
         providers: Vec<String>,
         retry_failures: bool,
+        parallelism: usize,
         mut stop_rx: watch::Receiver<bool>,
     ) {
         let run_id = Uuid::new_v4().to_string();
@@ -540,31 +629,27 @@ impl CrawlEngine {
             "info",
             "started",
             &format!(
-                "Comenzó extracción secuencial por WebView ({} proveedores).",
-                providers.len()
+                "Comenzó extracción por WebView ({} proveedores, hasta {parallelism} simultáneos).",
+                providers.len(),
             ),
             None,
         );
 
-        // Strictly one provider at a time, never in parallel.
-        for id in providers {
-            if *stop_rx.borrow() {
-                break;
-            }
-            let name = provider_name(&id);
-            self.set_status(|s| {
-                s.active_provider = Some(id.clone());
-                s.active_provider_name = Some(name.to_owned());
-                s.stage = Some("webview".into());
-                s.current_item = None;
-                s.message = format!("Abriendo WebView para {name}…");
-            });
-            if let Err(err) = self
-                .crawl_provider(&app, &id, &run_id, retry_failures, &mut stop_rx)
-                .await
-            {
-                self.store
-                    .log(Some(&id), "provider", "error", "failed", &err, None);
+        if parallelism > 1 {
+            self.run_parallel(&app, providers, &run_id, retry_failures, parallelism, &stop_rx)
+                .await;
+        } else {
+            for id in providers {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let run = ProviderRun {
+                    id: &id,
+                    webview: &self.webview,
+                    parallel: false,
+                };
+                self.run_provider(&app, run, &run_id, retry_failures, &mut stop_rx)
+                    .await;
             }
         }
 
@@ -577,38 +662,167 @@ impl CrawlEngine {
             if cancelled {
                 "Extracción detenida por el usuario."
             } else {
-                "Finalizó la extracción secuencial."
+                "Finalizó la extracción por WebView."
             },
             None,
         );
 
-        if let Ok(mut slot) = self.stop_tx.lock() {
-            *slot = None;
-        }
-        let has_manual = self
-            .manual_queue
-            .lock()
-            .ok()
-            .is_some_and(|q| !q.is_empty());
-        if !cancelled && has_manual {
-            self.ensure_manual_worker(app);
+        self.finish_run(app, &stop_rx, "Extracción detenida.", "Extracción finalizada");
+    }
+
+    fn finish_run(
+        &self,
+        app: AppHandle,
+        stop: &watch::Receiver<bool>,
+        cancelled_message: &str,
+        finished_label: &str,
+    ) {
+        let Ok(mut slot) = self.stop_tx.lock() else {
             return;
-        }
+        };
+        let cancelled = *stop.borrow();
         self.set_status(|s| {
             s.running = false;
             s.active_provider = None;
             s.active_provider_name = None;
+            s.active_providers.clear();
             s.stage = None;
             s.current_item = None;
             s.message = if cancelled {
-                "Extracción detenida.".into()
+                cancelled_message.into()
             } else {
                 format!(
-                    "Extracción finalizada: {} títulos actualizados, {} fallos.",
+                    "{finished_label}: {} títulos actualizados, {} fallos.",
                     s.updated_in_run, s.failures_in_run
                 )
             };
         });
+        *slot = None;
+        drop(slot);
+        let has_manual = self.manual_queue.lock().is_ok_and(|queue| !queue.is_empty());
+        if !cancelled && has_manual {
+            self.ensure_manual_worker(app);
+        }
+    }
+
+    async fn run_parallel(
+        &self,
+        app: &AppHandle,
+        providers: Vec<String>,
+        run_id: &str,
+        retry: bool,
+        limit: usize,
+        stop: &watch::Receiver<bool>,
+    ) {
+        let mut queued = providers.into_iter();
+        let mut workers = JoinSet::new();
+        let mut windows = HashMap::new();
+        loop {
+            while workers.len() < limit && !*stop.borrow() {
+                let Some(id) = queued.next() else {
+                    break;
+                };
+                let webview = WebViewRunner::for_provider(&id);
+                let engine = self.clone();
+                let app = app.clone();
+                let run_id = run_id.to_owned();
+                let mut stop = stop.clone();
+                let provider_id = id.clone();
+                let task_webview = webview.clone();
+                let worker = workers.spawn(async move {
+                    let run = ProviderRun {
+                        id: &provider_id,
+                        webview: &task_webview,
+                        parallel: true,
+                    };
+                    engine.run_provider(&app, run, &run_id, retry, &mut stop)
+                        .await;
+                });
+                windows.insert(worker.id(), (id, webview));
+            }
+            let Some(result) = workers.join_next_with_id().await else {
+                break;
+            };
+            let worker_id = match &result {
+                Ok((id, ())) => *id,
+                Err(error) => error.id(),
+            };
+            let Some((id, webview)) = windows.remove(&worker_id) else {
+                continue;
+            };
+            if let Err(error) = result {
+                self.set_status(|s| s.failures_in_run += 1);
+                self.store.log(Some(&id), "provider", "error", "failed", &error.to_string(), None);
+            }
+            if let Err(error) = webview.close_provider(app).await {
+                self.store.log(Some(&id), "webview", "warning", "failed", &error, None);
+            }
+            self.set_status(|s| {
+                s.active_providers.remove(&id);
+            });
+        }
+    }
+
+    async fn run_provider(
+        &self,
+        app: &AppHandle,
+        run: ProviderRun<'_>,
+        run_id: &str,
+        retry: bool,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        if *stop.borrow() {
+            return;
+        }
+        self.provider_progress(
+            &run,
+            "webview",
+            None,
+            format!("Abriendo WebView para {}…", provider_name(run.id)),
+        );
+        let result = if run.parallel {
+            let (pages, mut visits) = mpsc::channel(1);
+            tokio::select! {
+                result = self.crawl_provider(app, &run, run_id, retry, stop, Some(&mut visits)) => result,
+                () = self.watch_provider_pages(app, &run, pages) => Ok(()),
+            }
+        } else {
+            self.crawl_provider(app, &run, run_id, retry, stop, None).await
+        };
+        if let Err(error) = result {
+            self.store.log(Some(run.id), "provider", "error", "failed", &error, None);
+        }
+    }
+
+    async fn save_provider_visit(
+        &self,
+        run: &ProviderRun<'_>,
+        run_id: &str,
+        source: &mut WebViewSource,
+        page: VisitedPage,
+    ) -> Result<bool, String> {
+        let path = &page.url[url::Position::BeforePath..url::Position::AfterQuery];
+        self.provider_progress(run, "manual", Some(path.to_owned()), String::new());
+        match source.inspect_page(&page.url, &page.html).await {
+            Ok(entries) if !entries.is_empty() => {
+                let count = self.store.upsert_manual_titles(run.id, &entries, Some(run_id))?;
+                self.store.log(
+                    Some(run.id), "manual", "info", "detected",
+                    &format!("Página visitada ({path}): {count} títulos añadidos a la cola del proveedor."), None,
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind == NAVIGATION_CHANGED => {}
+            Err(error) if error.kind == "throttled" => {
+                self.record_provider_error(run.id, "manual", &error, None);
+                return Ok(false);
+            }
+            Err(error) => self.store.log(
+                Some(run.id), "manual", "warning", error.kind,
+                &format!("No se pudo extraer la página visitada ({path})."), error.status,
+            ),
+        }
+        Ok(true)
     }
 
     fn record_provider_error(&self, id: &str, stage: &str, err: &Failure, custom: Option<&str>) {
@@ -637,11 +851,13 @@ impl CrawlEngine {
     async fn crawl_provider(
         &self,
         app: &AppHandle,
-        id: &str,
+        run: &ProviderRun<'_>,
         run_id: &str,
         retry: bool,
         stop_rx: &mut watch::Receiver<bool>,
+        mut visits: Option<&mut mpsc::Receiver<VisitedPage>>,
     ) -> Result<(), String> {
+        let id = run.id;
         let (interval, pages_per_run, mut cursor, complete, discovery, updates, kind, retry_at) =
             self.store
                 .db()?
@@ -680,10 +896,13 @@ impl CrawlEngine {
         let name = provider_name(id);
 
         // Open visible interactive WebView on the provider origin.
-        self.webview.open_provider(app, &base_url, name).await?;
-        self.webview
+        run.webview.open_provider(app, &base_url, name, &self.store).await?;
+        run.webview
             .wait_origin_ready(app, &base_url, Duration::from_secs(12))
             .await?;
+        if *stop_rx.borrow() {
+            return Ok(());
+        }
 
         self.store
             .db()?
@@ -695,7 +914,7 @@ impl CrawlEngine {
             &base_url,
             interval,
             app.clone(),
-            self.webview.clone(),
+            run.webview.clone(),
         )
         .await
         .map_err(|err| {
@@ -734,41 +953,48 @@ impl CrawlEngine {
                 continue;
             }
             for page_idx in 0..pages_per_run {
-                if !wait_or_stop(next_request, stop_rx).await {
-                    return Ok(());
-                }
-                self.set_status(|s| {
-                    s.stage = Some(stage.to_owned());
-                    s.current_item = Some(if stage == "updates" {
-                        "Novedades recientes".to_owned()
-                    } else {
-                        format!(
-                            "Página {} ({})",
-                            page_idx + 1,
-                            cursor.as_deref().unwrap_or("inicio")
-                        )
-                    });
-                    s.message = format!("{name}: leyendo {stage} por WebView…");
-                });
-
-                let reply = match source
-                    .list(
-                        stage == "updates",
-                        if stage == "updates" {
-                            None
-                        } else {
-                            cursor.as_deref()
-                        },
-                    )
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(err) => {
-                        self.record_provider_error(id, stage, &err, None);
+                let reply = loop {
+                    if !wait_or_stop(next_request, stop_rx).await {
                         return Ok(());
                     }
+                    if let Some(visit) = visits.as_mut().and_then(|pages| pages.try_recv().ok()) {
+                        if !self.save_provider_visit(run, run_id, &mut source, visit).await? {
+                            return Ok(());
+                        }
+                        next_request = tokio::time::Instant::now() + distance;
+                        continue;
+                    }
+                    self.provider_progress(
+                        run,
+                        stage,
+                        Some(if stage == "updates" {
+                            "Novedades recientes".to_owned()
+                        } else {
+                            format!(
+                                "Página {} ({})",
+                                page_idx + 1,
+                                cursor.as_deref().unwrap_or("inicio")
+                            )
+                        }),
+                        format!("{name}: leyendo {stage} por WebView…"),
+                    );
+
+                    let reply = source
+                        .list(
+                            stage == "updates",
+                            if stage == "updates" { None } else { cursor.as_deref() },
+                        )
+                        .await;
+                    next_request = tokio::time::Instant::now() + distance;
+                    match reply {
+                        Ok(page) => break page,
+                        Err(error) if error.kind == NAVIGATION_CHANGED => continue,
+                        Err(error) => {
+                            self.record_provider_error(id, stage, &error, None);
+                            return Ok(());
+                        }
+                    }
                 };
-                next_request = tokio::time::Instant::now() + distance;
 
                 let repeated = self.store_page_items(id, stage, &reply.0, reply.1.as_deref())?;
                 if repeated {
@@ -799,12 +1025,33 @@ impl CrawlEngine {
             if *stop_rx.borrow() {
                 return Ok(());
             }
-            let Some(entry) = self.store.next_due_title(id, run_id, retry)? else {
-                break;
-            };
+            let entry = self.store.next_due_title(id, run_id, retry)?;
+            let mut visit = visits.as_mut().and_then(|pages| pages.try_recv().ok());
+            if entry.is_none() && visit.is_none() {
+                if let Some(pages) = visits.as_mut().filter(|_| self.store.auto_scrape_manual()) {
+                    // Allow a navigation that just happened to settle before closing this WebView.
+                    visit = tokio::select! {
+                        _ = stop_rx.changed() => return Ok(()),
+                        result = tokio::time::timeout(Duration::from_secs(3), pages.recv()) => result.ok().flatten(),
+                    };
+                }
+                if visit.is_none() {
+                    break;
+                }
+            }
             if !wait_or_stop(next_request, stop_rx).await {
                 return Ok(());
             }
+            if let Some(visit) = visit.or_else(|| visits.as_mut().and_then(|pages| pages.try_recv().ok())) {
+                if !self.save_provider_visit(run, run_id, &mut source, visit).await? {
+                    return Ok(());
+                }
+                next_request = tokio::time::Instant::now() + distance;
+                continue;
+            }
+            let Some(entry) = entry else {
+                break;
+            };
 
             let title_label = entry
                 .preview
@@ -813,18 +1060,16 @@ impl CrawlEngine {
                 .and_then(Value::as_str)
                 .unwrap_or(entry.external_id.as_str())
                 .to_owned();
-            self.set_status(|s| {
-                s.stage = Some("detail".into());
-                s.current_item = Some(title_label.clone());
-                s.message = format!("{name}: extrayendo «{title_label}»…");
-            });
+            let message = format!("{name}: extrayendo «{title_label}»…");
+            self.provider_progress(run, "detail", Some(title_label), message);
 
             let detail_res = source.detail(&entry).await;
             next_request = tokio::time::Instant::now() + distance;
 
             match detail_res {
                 Ok(item) => {
-                    self.capture_thumbnail(app, &item, &mut next_request, distance, stop_rx).await;
+                    self.capture_thumbnail(app, run.webview, &item, &mut next_request, distance, stop_rx)
+                        .await;
                     let catalog = self.store.catalog.clone();
                     let provider_id = id.to_owned();
                     let external_id = entry.external_id.clone();
@@ -875,6 +1120,7 @@ impl CrawlEngine {
                         }
                     }
                 }
+                Err(err) if err.kind == NAVIGATION_CHANGED => continue,
                 Err(err) => {
                     if matches!(
                         err.kind,
@@ -969,7 +1215,7 @@ impl CrawlEngine {
                     "INSERT INTO titles(provider, external, preview) VALUES(?1,?2,?3)
                      ON CONFLICT(provider, external) DO UPDATE SET
                        preview=excluded.preview,
-                       due=CASE WHEN ?4 AND titles.failures=0 THEN 0 ELSE titles.due END",
+                       due=CASE WHEN ?4 AND titles.failures=0 THEN min(0, titles.due) ELSE titles.due END",
                     params![
                         id,
                         item.external_id,
@@ -1409,4 +1655,32 @@ fn check_status(page: umd_providers::ExternalPage) -> Result<Vec<u8>, Failure> {
         });
     }
     Ok(page.bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_webviews_detect_navigation_independently() {
+        let mut first = PageNavigation::default();
+        let mut second = PageNavigation::default();
+        let start = Instant::now();
+        let halfway = start + NAVIGATION_SETTLE_TIME / 2;
+        let settled = start + NAVIGATION_SETTLE_TIME;
+        let page = |number| Some(format!("https://example.org/catalog?page={number}"));
+
+        assert!(!first.ready(page(2), start));
+        assert!(!second.ready(page(3), halfway));
+        assert!(first.ready(page(2), settled));
+        assert!(!second.ready(page(3), settled));
+        assert!(second.ready(page(3), halfway + NAVIGATION_SETTLE_TIME));
+        assert!(!first.ready(page(2), settled + NAVIGATION_SETTLE_TIME));
+
+        let next = settled + NAVIGATION_SETTLE_TIME;
+        assert!(!first.ready(page(4), next));
+        assert!(first.ready(page(4), next + NAVIGATION_SETTLE_TIME));
+        assert!(!first.ready(None, next + NAVIGATION_SETTLE_TIME));
+        assert!(!first.ready(page(4), next + NAVIGATION_SETTLE_TIME));
+    }
 }
