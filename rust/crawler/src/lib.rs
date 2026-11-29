@@ -33,6 +33,7 @@ struct ExportReply {
     path: Option<String>,
     items: usize,
     bytes: usize,
+    thumbnails: usize,
 }
 
 #[tauri::command]
@@ -188,16 +189,13 @@ async fn crawler_export_json(
                 path: None,
                 items,
                 bytes: 0,
+                thumbnails: 0,
             });
         };
         let path = file
             .into_path()
             .map_err(|_| "No se pudo resolver la ruta de destino.".to_owned())?;
-        let bytes = if pretty {
-            serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?
-        } else {
-            serde_json::to_vec(&doc).map_err(|e| e.to_string())?
-        };
+        let (bytes, thumbnails) = store.encode_export(doc, pretty)?;
         std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
         let path_str = path.to_string_lossy().into_owned();
         store.log(
@@ -205,7 +203,7 @@ async fn crawler_export_json(
             "export",
             "info",
             "completed",
-            &format!("Exportado JSON con {items} títulos en {path_str}."),
+            &format!("Exportado JSON con {items} títulos y {thumbnails} miniaturas adjuntas en {path_str}."),
             None,
         );
         Ok(ExportReply {
@@ -213,6 +211,7 @@ async fn crawler_export_json(
             path: Some(path_str),
             items,
             bytes: bytes.len(),
+            thumbnails,
         })
     })
     .await
@@ -234,6 +233,8 @@ async fn crawler_clear_catalog(engine: State<'_, CrawlEngine>) -> CommandResult<
         let mut db = store.db()?;
         let tx = db.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM titles", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM thumbnail_images", [])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM cursors", [])
             .map_err(|e| e.to_string())?;

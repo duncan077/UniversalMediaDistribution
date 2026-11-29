@@ -503,3 +503,42 @@ async fn admin_import_catalog_merges_by_default_and_replaces_when_requested() {
     assert_eq!(status, 200);
     assert_provider_counts(diagnostics);
 }
+
+#[tokio::test]
+async fn imported_webview_catalog_serves_embedded_thumbnails_from_disk() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(&dir, "127.0.0.1:12345".parse().unwrap(), EXTERNAL);
+    let origin = "https://catalog.example.org";
+    let cache = ThumbnailCache::open(dir.path(), origin, 16 << 20).unwrap();
+    let app = crate::router_with_thumbnails(state.clone(), Some(cache));
+    let id = uuid::Uuid::from_u128(41);
+    let source = "https://images.example.org/cover.webp";
+    let key = CatalogThumbnailUrls::key(&CatalogThumbnailUrls::source(source).unwrap());
+    let orphan = "0".repeat(64);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&image::RgbImage::from_pixel(8, 12, image::Rgb([41, 82, 105])))
+        .unwrap();
+    let encoded = STANDARD.encode(jpeg);
+    let doc = json!({
+        "format": umd_core::CATALOG_FORMAT, "version": 1,
+        "items": [{"syncId": id, "name": "Serie WebView", "mediaType": "book", "subtype": "manga",
+            "thumbnailRef": source, "onlineProviders": {"zonatmo": "library/manga/41/serie-webview"}}],
+        (CATALOG_THUMBNAIL_IMAGES): {(&key): &encoded, (&orphan): &encoded}
+    });
+    let (status, reply) = request(&app, "/import-catalog", true, "POST", doc).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["storedThumbnails"], 1);
+    assert_eq!(state.catalog.thumbnail_source(id).unwrap().as_deref(), Some(source));
+
+    drop(app);
+    let cache = ThumbnailCache::open(dir.path(), origin, 16 << 20).unwrap();
+    let response = crate::router_with_thumbnails(state, Some(cache)).oneshot(
+        Request::get(format!("/api/v1/catalog/thumbnails/{id}/{key}.jpg"))
+            .body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+    assert!(to_bytes(response.into_body(), 8192).await.unwrap().starts_with(&[0xff, 0xd8, 0xff]));
+}

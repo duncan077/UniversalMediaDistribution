@@ -210,7 +210,10 @@ fn without_artwork(value: &mut Value) {
 /// Links between a provider's own identifiers and catalog titles. Created with
 /// the library so adding a title does not run schema statements each time.
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS rust_crawl_bindings(provider TEXT NOT NULL, external TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES rust_catalog(id) ON DELETE CASCADE, PRIMARY KEY(provider,external));")?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rust_crawl_bindings(provider TEXT NOT NULL, external TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES rust_catalog(id) ON DELETE CASCADE, PRIMARY KEY(provider,external));
+         CREATE INDEX IF NOT EXISTS rust_crawl_bindings_provider_title ON rust_crawl_bindings(provider COLLATE NOCASE,item_id,external);",
+    )?;
     Ok(())
 }
 impl CatalogStore {

@@ -388,7 +388,7 @@ byId("btn-export").addEventListener("click", async () => {
       pretty: byId("opt-pretty").checked
     });
     if (res.saved) {
-      showStatus(`Exportado correctamente: ${fmt.format(res.items)} títulos (${bytesText(res.bytes)}) en ${res.path}. Ya podés importarlo desde /admin.`);
+      showStatus(`Exportados ${fmt.format(res.items)} títulos y ${fmt.format(res.thumbnails)} miniaturas adjuntas (${bytesText(res.bytes)}) en ${res.path}. Ya podés importarlo desde /admin.`);
     }
   } catch (err) {
     showError(String(err));

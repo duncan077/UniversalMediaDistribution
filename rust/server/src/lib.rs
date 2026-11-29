@@ -56,6 +56,7 @@ pub fn router_with_thumbnails(state: ServerState, thumbnails: Option<ThumbnailCa
         admitted: Arc::new(Semaphore::new(thumbnails::MAX_REQUESTS)),
         ..CatalogWork::default()
     };
+    let import_thumbnails = work.thumbnails.clone();
     Router::new()
         .route("/api/v1/catalog/current", get(current).put(publish))
         .route("/api/v1/catalog/metadata", get(metadata))
@@ -82,7 +83,7 @@ pub fn router_with_thumbnails(state: ServerState, thumbnails: Option<ThumbnailCa
                 .route("/api/v1/catalog/thumbnails/{id}/{file}", get(thumbnails::serve))
                 .layer(Extension(thumbnail_work)),
         )
-        .merge(admin::routes(&state))
+        .merge(admin::routes(&state).layer(Extension(import_thumbnails)))
         .merge(
             accounts::routes(&state)
                 .merge(releases::routes())

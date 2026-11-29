@@ -3,19 +3,24 @@ use axum::{
     http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{codecs::jpeg::JpegEncoder, ImageReader, Limits};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Cursor},
     path::Path as FsPath,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
-use umd_core::{public_url::public_ip, CatalogThumbnailUrls, CATALOG_THUMBNAIL_PREFIX};
+use umd_core::{
+    public_url::public_ip, CatalogThumbnailUrls, CATALOG_THUMBNAIL_PREFIX,
+    MAX_PORTABLE_THUMBNAIL_BYTES, PORTABLE_THUMBNAIL_DIMENSIONS,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -167,6 +172,52 @@ impl ThumbnailCache {
 
     pub(crate) fn urls(&self) -> &CatalogThumbnailUrls {
         &self.0.urls
+    }
+
+    pub(crate) fn seed_exported(
+        &self,
+        images: Map<String, Value>,
+        permitted: &HashSet<String>,
+    ) -> CacheResult<usize> {
+        let mut db = self.0.db.lock().map_err(|_| "Thumbnail cache unavailable")?;
+        let tx = db.transaction()?;
+        let stored_at = chrono::Utc::now().timestamp();
+        let mut count = 0;
+        {
+            let mut insert = tx.prepare(
+                "INSERT OR IGNORE INTO thumbnails(key,bytes,stored_at) VALUES(?1,?2,?3)",
+            )?;
+            let mut existing = tx.prepare("SELECT 1 FROM thumbnails WHERE key=?1")?;
+            for (key, image) in images {
+                if !permitted.contains(&key) || existing.exists([&key])? {
+                    continue;
+                }
+                let Some(encoded) = image.as_str().filter(|value| {
+                    value.len() <= MAX_PORTABLE_THUMBNAIL_BYTES.div_ceil(3) * 4
+                }) else {
+                    continue;
+                };
+                let Ok(bytes) = STANDARD.decode(encoded) else { continue; };
+                if bytes.len() > MAX_PORTABLE_THUMBNAIL_BYTES
+                    || !bytes.starts_with(&[0xff, 0xd8, 0xff])
+                {
+                    continue;
+                }
+                let reader = ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Jpeg);
+                let Ok((width, height)) = reader.into_dimensions() else { continue; };
+                let (max_width, max_height) = PORTABLE_THUMBNAIL_DIMENSIONS;
+                if !(1..=max_width).contains(&width) || !(1..=max_height).contains(&height) {
+                    continue;
+                }
+                let Ok(jpeg) = encode_thumbnail(&bytes) else { continue; };
+                count += insert.execute(params![key, jpeg, stored_at])?;
+            }
+        }
+        tx.commit()?;
+        if count > 0 {
+            prune(&mut db, self.0.budget, "")?;
+        }
+        Ok(count)
     }
 
     async fn read(&self, key: &str) -> CacheResult<Option<Thumbnail>> {

@@ -187,6 +187,16 @@ impl WebViewRunner {
         session_origin: &Url,
         req: ExternalRequest,
     ) -> umd_providers::Result<ExternalPage> {
+        self.fetch_with_timeout(app, session_origin, req, Duration::from_secs(30)).await
+    }
+
+    pub(crate) async fn fetch_with_timeout(
+        &self,
+        app: &AppHandle,
+        session_origin: &Url,
+        req: ExternalRequest,
+        timeout: Duration,
+    ) -> umd_providers::Result<ExternalPage> {
         if req.url.scheme() != "https" || !umd_core::public_url::web_url(&req.url) {
             return Err(failure("parse_or_storage_error", None));
         }
@@ -218,6 +228,7 @@ impl WebViewRunner {
             None => "null".to_owned(),
         };
         let limit = req.limit.min(16 * 1024 * 1024);
+        let timeout_ms = timeout.saturating_sub(Duration::from_secs(1)).min(Duration::from_secs(25)).as_millis();
         let mode_json = if same_origin { "\"same-origin\"" } else { "\"cors\"" };
         let creds_json = if same_origin { "\"include\"" } else { "\"omit\"" };
 
@@ -243,7 +254,7 @@ impl WebViewRunner {
                     mode:{mode_json},
                     credentials:{creds_json},
                     redirect:"follow",
-                    signal:AbortSignal.timeout(25000)
+                    signal:AbortSignal.timeout({timeout_ms})
                   }});
                   let bytes=new Uint8Array(0);
                   if(res.body && res.body.getReader){{
@@ -288,7 +299,7 @@ impl WebViewRunner {
             return Err(failure("network", None));
         }
 
-        let read_result = tokio::time::timeout(Duration::from_secs(30), async {
+        let read_result = tokio::time::timeout(timeout, async {
             loop {
                 let poll_script = format!(
                     "(()=>{{const s=window[{slot_json}];if(!s||!s.done)return null;return JSON.stringify({{ok:s.ok,status:s.status||0,url:s.url||'',retryAfter:s.retryAfter||null,len:s.bytes?s.bytes.length:0,error:s.error||''}});}})()"

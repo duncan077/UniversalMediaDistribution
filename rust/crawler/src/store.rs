@@ -1,12 +1,19 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::{codecs::jpeg::JpegEncoder, ImageReader, Limits};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
+    collections::HashSet,
+    io::Cursor,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use umd_core::CatalogStore;
+use umd_core::{
+    CatalogDocument, CatalogStore, CatalogThumbnailUrls, CATALOG_THUMBNAIL_IMAGES,
+    MAX_DOCUMENT_BYTES, MAX_PORTABLE_THUMBNAIL_BYTES, PORTABLE_THUMBNAIL_DIMENSIONS,
+};
 use umd_providers::Site;
 
 pub const PROVIDERS: &[(&str, &str)] = &[
@@ -150,6 +157,7 @@ impl LocalStore {
              CREATE INDEX IF NOT EXISTS title_due ON titles(provider, due, external);
              CREATE TABLE IF NOT EXISTS fingerprints(provider TEXT, digest BLOB, PRIMARY KEY(provider, digest));
              CREATE TABLE IF NOT EXISTS cursors(provider TEXT, cursor TEXT, PRIMARY KEY(provider, cursor));
+             CREATE TABLE IF NOT EXISTS thumbnail_images(key TEXT PRIMARY KEY, image BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS events(
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                time INTEGER NOT NULL,
@@ -189,6 +197,82 @@ impl LocalStore {
         self.db
             .lock()
             .map_err(|_| "Base de datos del extractor ocupada.".to_owned())
+    }
+
+    pub(crate) fn has_thumbnail(&self, key: &str) -> Result<bool, String> {
+        self.db()?
+            .prepare_cached("SELECT 1 FROM thumbnail_images WHERE key=?1")
+            .and_then(|mut statement| statement.exists([key]))
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn save_thumbnail(&self, key: &str, image: &[u8]) -> Result<(), String> {
+        let Some(image) = portable_thumbnail(image) else {
+            return Ok(());
+        };
+        self.db()?
+            .execute(
+                "INSERT OR IGNORE INTO thumbnail_images(key,image) VALUES(?1,?2)",
+                params![key, image],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn encode_export(
+        &self,
+        mut document: CatalogDocument,
+        pretty: bool,
+    ) -> Result<(Vec<u8>, usize), String> {
+        let encode = |doc: &CatalogDocument| {
+            if pretty {
+                serde_json::to_vec_pretty(doc)
+            } else {
+                serde_json::to_vec(doc)
+            }
+        };
+        let base = encode(&document).map_err(|e| e.to_string())?;
+        let mut budget = MAX_DOCUMENT_BYTES.saturating_sub(base.len()).saturating_sub(128);
+        let mut images = Map::new();
+        if budget > 80 {
+            let db = self.db()?;
+            let mut lookup = db.prepare_cached("SELECT image FROM thumbnail_images WHERE key=?1")
+                .map_err(|e| e.to_string())?;
+            let mut seen = HashSet::new();
+            for item in &document.items {
+                let Some(source) = item.metadata.get("thumbnailRef")
+                    .and_then(Value::as_str)
+                    .and_then(CatalogThumbnailUrls::source)
+                else {
+                    continue;
+                };
+                let key = CatalogThumbnailUrls::key(&source);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let image: Option<Vec<u8>> = lookup
+                    .query_row([&key], |row| row.get(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some(image) = image else {
+                    continue;
+                };
+                // Each entry also uses up to 80 bytes for its hash key and JSON formatting.
+                let encoded = STANDARD.encode(image);
+                let Some(remaining) = budget.checked_sub(encoded.len() + 80) else {
+                    continue;
+                };
+                budget = remaining;
+                images.insert(key, Value::String(encoded));
+            }
+        }
+        let count = images.len();
+        if count == 0 {
+            return Ok((base, 0));
+        }
+        drop(base);
+        document.extra.insert(CATALOG_THUMBNAIL_IMAGES.into(), Value::Object(images));
+        Ok((encode(&document).map_err(|e| e.to_string())?, count))
     }
 
     pub fn log(
@@ -493,6 +577,32 @@ impl LocalStore {
     }
 }
 
+fn portable_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok();
+    let (width, height) = reader()?.into_dimensions().ok()?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 8_000_000 {
+        return None;
+    }
+    let mut decoder = reader()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(32 << 20);
+    decoder.limits(limits);
+    let raster = decoder.decode().ok()?;
+    let (max_width, max_height) = PORTABLE_THUMBNAIL_DIMENSIONS;
+    for (width, height, quality) in [(max_width, max_height, 65), (144, 216, 54), (96, 144, 50)] {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode_image(&raster.thumbnail(width, height).to_rgb8())
+            .ok()?;
+        if jpeg.len() <= MAX_PORTABLE_THUMBNAIL_BYTES {
+            return Some(jpeg);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +648,12 @@ mod tests {
     fn local_catalog_merges_and_exports_valid_document() {
         let dir = temp_dir("export");
         let store = LocalStore::open(&dir).unwrap();
+        let cover = "https://images.example.org/naruto.webp";
+        let cover_key = CatalogThumbnailUrls::key(&CatalogThumbnailUrls::source(cover).unwrap());
+        let raster = image::RgbImage::from_pixel(400, 600, image::Rgb([192, 128, 64]));
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&raster).unwrap();
+        store.save_thumbnail(&cover_key, &jpeg).unwrap();
 
         let item = CatalogItem {
             sync_id: None,
@@ -547,6 +663,7 @@ mod tests {
             deleted: false,
             metadata: BTreeMap::from([
                 ("description".into(), Value::String("Ninja".into())),
+                ("thumbnailRef".into(), Value::String(cover.into())),
                 (
                     "sources".into(),
                     serde_json::json!([{
@@ -566,11 +683,17 @@ mod tests {
         let mut doc = store.catalog.export_with_provider_bindings().unwrap();
         doc.source_label = Some("UMD WebView Crawler".into());
 
-        let json = serde_json::to_vec(&doc).unwrap();
+        let (json, thumbnails) = store.encode_export(doc, true).unwrap();
+        assert_eq!(thumbnails, 1);
         let parsed = CatalogDocument::parse(&json).unwrap();
         assert_eq!(parsed.items.len(), 1);
         assert_eq!(parsed.items[0].name, "Naruto");
         assert_eq!(parsed.items[0].metadata["onlineProviders"]["jkanime"], "naruto");
+        assert_eq!(parsed.items[0].metadata["thumbnailRef"], cover);
+        let embedded = parsed.extra[CATALOG_THUMBNAIL_IMAGES][&cover_key].as_str().unwrap();
+        let jpeg = STANDARD.decode(embedded).unwrap();
+        assert!(jpeg.len() <= MAX_PORTABLE_THUMBNAIL_BYTES);
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), 192);
         assert_eq!(parsed.source_label.as_deref(), Some("UMD WebView Crawler"));
 
         let _ = std::fs::remove_dir_all(&dir);

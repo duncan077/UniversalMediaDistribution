@@ -1,9 +1,9 @@
 mod crawl;
 mod source;
 mod torrent_feed;
-use crate::{authorize_publication, ApiError, ApiResult, ServerState};
+use crate::{authorize_publication, ApiError, ApiResult, ServerState, ThumbnailCache};
 use axum::{
-    extract::{Query, Request, State},
+    extract::{Extension, Query, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use source::PROVIDERS;
 use std::sync::atomic::Ordering;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use umd_core::{CatalogThumbnailUrls, CATALOG_THUMBNAIL_IMAGES};
 fn internal(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(%error,"Crawler operation failed");
     ApiError(
@@ -244,6 +245,7 @@ fn catalog_provider_links(item: &umd_core::CatalogItem) -> impl Iterator<Item = 
 async fn import_catalog(
     State(s): State<ServerState>,
     Query(query): Query<ImportQuery>,
+    Extension(cache): Extension<Option<ThumbnailCache>>,
     request: Request,
 ) -> ApiResult {
     let limit = s.accounts.limits.json;
@@ -258,9 +260,19 @@ async fn import_catalog(
     let replace = query.replace;
     let state = s.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let document = umd_core::CatalogDocument::parse_with_limit(&body, limit)
+        let mut document = umd_core::CatalogDocument::parse_with_limit(&body, limit)
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
         drop(body);
+        let images = match (cache, document.extra.remove(CATALOG_THUMBNAIL_IMAGES)) {
+            (Some(cache), Some(Value::Object(images))) if !images.is_empty() => {
+                let permitted = document.items.iter().filter(|item| !item.deleted)
+                    .filter_map(|item| item.metadata.get("thumbnailRef").and_then(Value::as_str))
+                    .filter_map(CatalogThumbnailUrls::source)
+                    .map(|url| CatalogThumbnailUrls::key(&url)).collect();
+                Some((cache, images, permitted))
+            }
+            _ => None,
+        };
         let imported = document.items.len();
         let updated = if replace {
             let mut links = Vec::new();
@@ -295,10 +307,19 @@ async fn import_catalog(
             }
             changed
         };
+        let stored_thumbnails = images.map_or(0, |(cache, images, permitted)| {
+            match cache.seed_exported(images, &permitted) {
+                Ok(count) => count,
+                Err(error) => {
+                    tracing::warn!(%error, "Could not seed imported thumbnails");
+                    0
+                }
+            }
+        });
         let (total_titles, revision, updated_at) =
             state.catalog.crawl_summary().map_err(internal)?;
         let mode = if replace { "replace" } else { "merge" };
-        let message = if replace {
+        let mut message = if replace {
             format!(
                 "Catálogo reemplazado con {imported} títulos (revisión {revision}, total {total_titles})."
             )
@@ -307,12 +328,16 @@ async fn import_catalog(
                 "Importados {imported} títulos ({updated} nuevos o actualizados; total {total_titles} en catálogo)."
             )
         };
+        if stored_thumbnails > 0 {
+            message.push_str(&format!(" Se guardaron {stored_thumbnails} miniaturas."));
+        }
         let _ = state
             .admin
             .server_event("import", "info", "updated", &message, None);
         Ok(json!({
             "imported": imported,
             "updated": updated,
+            "storedThumbnails": stored_thumbnails,
             "totalTitles": total_titles,
             "revision": revision,
             "updatedAt": updated_at,

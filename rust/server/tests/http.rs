@@ -99,7 +99,7 @@ fn app_with_catalog(catalog: CatalogStore) -> axum::Router {
 }
 
 #[tokio::test]
-async fn title_detail_exposes_crawler_provider_references() {
+async fn provider_search_and_detail_expose_crawler_bindings_on_legacy_titles() {
     let catalog = CatalogStore::in_memory().unwrap();
     let id = uuid::Uuid::new_v4();
     let item = serde_json::from_value(json!({
@@ -107,7 +107,18 @@ async fn title_detail_exposes_crawler_provider_references() {
         "units":[{"kind":"episode","displayNumber":"1"}]
     })).unwrap();
     catalog.merge_scraped("jkanime", "serie", item).unwrap();
+    let query = serde_json::from_value(json!({"sourceProvider":"jkanime","summary":true})).unwrap();
+    assert_eq!(catalog.page(&query).unwrap().total, 1);
     let app = app_with_catalog(catalog);
+    let response = app.clone().oneshot(
+        Request::get("/api/v1/catalog/search?provider=JKAnime&summary=true&subtypeGroup=anime&limit=1")
+            .body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary: Value = serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap();
+    assert_eq!(summary["items"][0]["syncId"], json!(id));
+    assert_eq!(summary["items"][0]["onlineProviders"], json!({"jkanime":"serie"}));
+    assert!(summary["items"][0].get("units").is_none());
     let response = app.oneshot(
         Request::get(format!("/api/v1/catalog/items/{id}"))
             .body(Body::empty()).unwrap()

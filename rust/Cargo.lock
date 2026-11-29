@@ -6603,10 +6603,11 @@ dependencies = [
 
 [[package]]
 name = "umd-crawler"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "image",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
@@ -6624,7 +6625,7 @@ dependencies = [
 
 [[package]]
 name = "umd-desktop"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "adblock",
  "axum",
@@ -6693,7 +6694,7 @@ dependencies = [
 
 [[package]]
 name = "umd-server"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "axum",
  "base64 0.22.1",

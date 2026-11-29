@@ -441,6 +441,23 @@ impl CatalogStore {
         let db = self.0.lock().map_err(|_| Error::Lock)?;
         let _tx = db.unchecked_transaction()?;
         let (revision, stamp, source) = state(&db)?;
+        let provider = [
+            query.filters.source_provider.as_deref(),
+            query.filters.provider.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|id| !id.is_empty());
+        let mut binding_query = provider
+            .map(|id| {
+                db.prepare_cached(
+                    "SELECT provider,external FROM rust_crawl_bindings WHERE provider=?1 COLLATE NOCASE
+                     AND item_id=?2 AND umd_provider_ref(external) ORDER BY external LIMIT 1",
+                )
+                .map(|statement| (id, statement))
+            })
+            .transpose()?;
         let mut body = Vec::with_capacity(max.min(64 << 10));
         if !search {
             body.extend_from_slice(format!(r#"{{"revision":{revision},"document":"#).as_bytes());
@@ -468,13 +485,22 @@ impl CatalogStore {
                 more = true;
                 break;
             }
-            let payload = public_payload(raw_text(row, 1)?, thumbnails)?;
+            let key: String = row.get(0)?;
+            let raw = raw_text(row, 1)?;
+            let bound = if let Some((provider, statement)) = &mut binding_query {
+                statement
+                    .query_row(params![*provider, &key], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?
+            } else {
+                None
+            };
+            let raw = with_provider_binding(raw, bound)?;
+            let payload = public_payload(&raw, thumbnails)?;
             if body.len() + payload.len() + usize::from(!added.is_empty()) + min_footer > max
             {
                 more = true;
                 break;
             }
-            let key: String = row.get(0)?;
             added.push((body.len(), key));
             if added.len() > 1 {
                 body.push(b',');
@@ -1250,6 +1276,25 @@ fn public_payload<'a>(
     thumbnails: Option<&CatalogThumbnailUrls>,
 ) -> Result<Cow<'a, [u8]>> {
     thumbnails.map_or_else(|| Ok(Cow::Borrowed(payload)), |urls| urls.rewrite(payload))
+}
+
+fn with_provider_binding(payload: &[u8], binding: Option<(String, String)>) -> Result<Cow<'_, [u8]>> {
+    let Some((provider, external)) = binding else {
+        return Ok(Cow::Borrowed(payload));
+    };
+    let mut item: Value = serde_json::from_slice(payload)?;
+    let links = &mut item["onlineProviders"];
+    if let Some(links) = links.as_object_mut() {
+        if links.iter().any(|(id, reference)| {
+            id.eq_ignore_ascii_case(&provider) && reference.as_str().is_some_and(provider_reference)
+        }) {
+            return Ok(Cow::Borrowed(payload));
+        }
+        links.insert(provider, Value::String(external));
+    } else {
+        *links = serde_json::json!({(provider): external});
+    }
+    Ok(Cow::Owned(serde_json::to_vec(&item)?))
 }
 
 fn encode_document(

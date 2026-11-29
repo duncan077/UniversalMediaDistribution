@@ -97,6 +97,9 @@ pub fn register(db: &Connection) -> rusqlite::Result<()> {
     db.create_scalar_function("umd_label", 1, flags, |c| {
         Ok(text(c)?.unwrap_or_default().trim().to_uppercase())
     })?;
+    db.create_scalar_function("umd_provider_ref", 1, flags, |c| {
+        Ok(text(c)?.is_some_and(crate::provider_reference))
+    })?;
     db.create_scalar_function("umd_status", 1, flags, |c| {
         Ok(status(text(c)?.unwrap_or_default()))
     })?;
@@ -180,13 +183,20 @@ pub fn apply(f: &CatalogFilters, sql: &mut String, args: &mut Vec<Value>) {
                 AND EXISTS(SELECT 1 FROM json_each(person.value,'$.credits') AS credit
                     WHERE credit.value IS NOT NULL AND lower(trim(credit.value->>'role')) IN {DISTRIBUTOR_ROLES_SQL}))
               OR EXISTS(SELECT 1 FROM json_each(s.summary,'$.onlineProviders') AS src
-                WHERE src.key IS NOT NULL AND umd_label(src.key)=?{i}))"
+                WHERE src.key IS NOT NULL AND umd_label(src.key)=?{i})
+              OR EXISTS(SELECT 1 FROM rust_crawl_bindings AS binding
+                WHERE binding.provider=?{i} COLLATE NOCASE AND binding.item_id=c.id AND umd_provider_ref(binding.external)))"
         ));
     }
-    if let Some(provider) = f.source_provider.as_deref().filter(|s| !s.is_empty()) {
-        sql.push_str(" AND EXISTS(SELECT 1 FROM json_each(s.summary,'$.onlineProviders') AS src
-            WHERE src.key = ? COLLATE NOCASE AND src.type='text' AND length(trim(src.value)) > 0)");
+    if let Some(provider) = f.source_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push(provider.to_owned().into());
+        let i = args.len();
+        sql.push_str(&format!(
+            " AND (EXISTS(SELECT 1 FROM json_each(s.summary,'$.onlineProviders') AS src
+                WHERE src.key=?{i} COLLATE NOCASE AND src.type='text' AND length(trim(src.value)) > 0)
+              OR EXISTS(SELECT 1 FROM rust_crawl_bindings AS binding
+                WHERE binding.provider=?{i} COLLATE NOCASE AND binding.item_id=c.id AND umd_provider_ref(binding.external)))"
+        ));
     }
     const SUBTYPE: &str =
         "replace(replace(replace(replace(lower(s.summary->>'subtype'),'movie.',''),'book.',''),'-','_'),' ','_')";

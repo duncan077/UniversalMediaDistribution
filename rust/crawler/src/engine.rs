@@ -13,7 +13,7 @@ use std::{
 };
 use tauri::AppHandle;
 use tokio::sync::watch;
-use umd_core::{capibara, CatalogItem, MAX_DOCUMENT_BYTES};
+use umd_core::{capibara, CatalogItem, CatalogThumbnailUrls, MAX_DOCUMENT_BYTES};
 use umd_providers::{Entry, ExternalRequest, Failure, Provider, Site};
 use url::Url;
 use uuid::Uuid;
@@ -67,6 +67,46 @@ impl CrawlEngine {
     fn set_status(&self, update: impl FnOnce(&mut LiveStatus)) {
         if let Ok(mut guard) = self.status.lock() {
             update(&mut guard);
+        }
+    }
+
+    async fn capture_thumbnail(
+        &self,
+        app: &AppHandle,
+        item: &CatalogItem,
+        next_request: &mut tokio::time::Instant,
+        interval: Duration,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        let Some(url) = item.metadata.get("thumbnailRef")
+            .and_then(Value::as_str)
+            .and_then(CatalogThumbnailUrls::source)
+        else {
+            return;
+        };
+        let key = CatalogThumbnailUrls::key(&url);
+        if self.store.has_thumbnail(&key) != Ok(false) || !wait_or_stop(*next_request, stop).await {
+            return;
+        }
+        let Some(origin) = self.webview.current_url(app) else {
+            return;
+        };
+        let page = self.webview.fetch_with_timeout(
+            app,
+            &origin,
+            ExternalRequest {
+                url,
+                method: "GET".into(),
+                headers: vec![("accept".into(), "image/webp,image/jpeg,image/png,image/gif".into())],
+                body: None,
+                limit: 2 << 20,
+            },
+            Duration::from_secs(7),
+        ).await;
+        *next_request = tokio::time::Instant::now() + interval;
+        if let Ok(umd_providers::ExternalPage { status: 200, bytes, .. }) = page {
+            let store = self.store.clone();
+            let _ = tokio::task::spawn_blocking(move || store.save_thumbnail(&key, &bytes)).await;
         }
     }
 
@@ -338,6 +378,7 @@ impl CrawlEngine {
 
                 match detail_res {
                     Ok(item) => {
+                        self.capture_thumbnail(&app, &item, &mut next_request, distance, &mut stop_rx).await;
                         let catalog = self.store.catalog.clone();
                         let provider_id = job.provider_id.clone();
                         let external_id = entry.external_id.clone();
@@ -783,6 +824,7 @@ impl CrawlEngine {
 
             match detail_res {
                 Ok(item) => {
+                    self.capture_thumbnail(app, &item, &mut next_request, distance, stop_rx).await;
                     let catalog = self.store.catalog.clone();
                     let provider_id = id.to_owned();
                     let external_id = entry.external_id.clone();
