@@ -761,6 +761,14 @@ async fn resolve_pages(
             }
             Page::Html(mut base, html) => {
                 base.set_fragment(None);
+                if browser.as_ref().is_some_and(|candidate| {
+                    (hosters::poseidon_player(candidate)
+                        && candidate.origin() != base.origin()
+                        && hosters::approved_delegate(candidate, &base))
+                        || hosters::vidara_mirror_target(candidate, &base)
+                }) {
+                    *browser = Some(base.clone());
+                }
                 visited.insert(base.clone());
                 if let Some(next) = hosters::protocols::frembed(&base, &html) {
                     parent = base;
@@ -768,6 +776,14 @@ async fn resolve_pages(
                     continue;
                 }
                 let doc = Document::from(html.as_str());
+                if let Some(next) = hosters::vidara_mirror(&base, &doc) {
+                    if browser.is_some() {
+                        *browser = Some(next.clone());
+                    }
+                    parent = base;
+                    url = next;
+                    continue;
+                }
                 if let Some(mut stream) = extract(&base, &doc) {
                     stream.referer = Some(base.to_string());
                     return Ok(stream);
@@ -788,7 +804,62 @@ async fn resolve_pages(
     Err("La página no publica una fuente compatible con el reproductor.".into())
 }
 
-pub(crate) async fn provider_web_address(url: Url) -> CommandResult<Url> {
+fn poseidon_web_destination(wrapper: &Url, page: &Url, html: &str) -> CommandResult<Url> {
+    let next = if page.origin() != wrapper.origin() {
+        Some(page.clone())
+    } else {
+        let doc = Document::from(html);
+        hosters::redirect(page, &doc).or_else(|| declared::embed(page, &doc))
+    };
+    next.filter(|url| url.origin() != wrapper.origin() && hosters::approved_delegate(wrapper, url))
+        .ok_or_else(|| {
+            "Poseidon HD2 no devolvió un reproductor compatible. Elegí otro servidor.".into()
+        })
+}
+
+async fn vidara_web_mirror(url: &Url) -> CommandResult<Option<Url>> {
+    let response = fetch_response(
+        url.clone(),
+        Duration::from_secs(8),
+        Some(url),
+        None,
+        None,
+        RequestKind::Page,
+    )
+    .await?;
+    let page = response.url().clone();
+    if page.origin() != url.origin() {
+        return Ok(hosters::vidara_mirror_target(url, &page).then_some(page));
+    }
+    let html = bounded_text(response, 512 * 1024).await?;
+    let doc = Document::from(html.as_str());
+    Ok(hosters::vidara_mirror(url, &doc))
+}
+
+pub(crate) async fn provider_web_address(mut url: Url) -> CommandResult<Url> {
+    if hosters::poseidon_player(&url) {
+        let parent = crate::providers::provider_referer("poseidon-hd2")
+            .unwrap_or_else(|| url.clone());
+        let response = fetch_response(
+            url.clone(),
+            Duration::from_secs(8),
+            Some(&parent),
+            None,
+            Some(&parent),
+            RequestKind::Page,
+        )
+        .await?;
+        let page = response.url().clone();
+        let html = if page.origin() == url.origin() {
+            bounded_text(response, 512 * 1024).await?
+        } else {
+            String::new()
+        };
+        url = poseidon_web_destination(&url, &page, &html)?;
+    }
+    if hosters::vidara_primary(&url) {
+        return Ok(vidara_web_mirror(&url).await.ok().flatten().unwrap_or(url));
+    }
     if let Some(endpoint) = hosters::upnshare_endpoint(&url) {
         if let Ok(resolved) =
             timeout(Duration::from_secs(12), upnshare_player(&url, endpoint)).await
@@ -839,7 +910,14 @@ pub async fn resolve_video(
     let url = Url::parse(address.trim()).map_err(|_| "Enlace de video inválido.")?;
     if web_fallback == Some(true) {
         if let Some(player) = umd_providers::canonical_framex_embed_url(&url) {
-            return Ok(VideoResolution::Web { provider_player: player.into() });
+            return Ok(VideoResolution::Web {
+                provider_player: player.into(),
+            });
+        }
+        if provider.as_deref() == Some("poseidon-hd2") && hosters::poseidon_title_page(&url) {
+            return Ok(VideoResolution::Web {
+                provider_player: url.into(),
+            });
         }
     }
     if trusted_server(&store, &url)? {

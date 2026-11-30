@@ -115,6 +115,113 @@ async fn poseidon_uses_the_final_voe_player_if_it_requires_verification() {
 }
 
 #[tokio::test]
+async fn poseidon_opens_the_declared_player_without_cross_origin_webview_navigation() {
+    let wrapper = Url::parse("https://player.poseidonhd2.co/player.php?h=test").unwrap();
+    let target = Url::parse("https://vidara.to/e/example").unwrap();
+    let mirror = Url::parse("https://sufgbva.com/e/example").unwrap();
+    let html = r#"<script>var url = "https://vidara.to/e/example";</script>"#;
+
+    assert_eq!(
+        poseidon_web_destination(&wrapper, &wrapper, html).unwrap(),
+        target
+    );
+    assert_eq!(
+        poseidon_web_destination(&wrapper, &target, "").unwrap(),
+        target
+    );
+    let mut browser = Some(wrapper.clone());
+    let resolution = resolve_pages(wrapper.clone(), None, &mut browser, async |url, parent| {
+        if url == wrapper {
+            return Ok(Page::Html(url, html.into()));
+        }
+        if url == target {
+            assert_eq!(parent, wrapper);
+            return Ok(Page::Html(
+                url,
+                r#"<script>var MIRROR = 'https://sufgbva.com/e/example';</script>"#.into(),
+            ));
+        }
+        assert_eq!(url, mirror);
+        assert_eq!(parent, target);
+        Ok(Page::Html(url, "<main>External player</main>".into()))
+    })
+    .await;
+    assert!(resolution.is_err());
+    assert_eq!(browser, Some(mirror));
+}
+
+#[test]
+fn poseidon_web_destination_rejects_arbitrary_urls_and_non_player_paths() {
+    let wrapper = Url::parse("https://player.poseidonhd2.co/player.php?h=test").unwrap();
+    for candidate in [
+        "https://unrecognized.example/e/test",
+        "https://127.0.0.1/e/test",
+        "https://vidara.to/account",
+        "https://player.poseidonhd2.co/player.php?h=other",
+    ] {
+        let html = format!("<script>var url = '{candidate}';</script>");
+        assert!(poseidon_web_destination(&wrapper, &wrapper, &html).is_err());
+    }
+    let html = r#"<script>var url = "https://streamwish.to/e/test";</script>"#;
+    assert_eq!(
+        poseidon_web_destination(&wrapper, &wrapper, html)
+            .unwrap()
+            .host_str(),
+        Some("streamwish.to")
+    );
+    assert!(!hosters::poseidon_player(
+        &Url::parse("https://player.poseidonhd2.co/download.php?h=test").unwrap()
+    ));
+}
+
+#[test]
+fn vidara_only_uses_the_known_mirror_for_the_same_video() {
+    let page = Url::parse("https://vidara.to/e/example").unwrap();
+    for candidate in [
+        "https://unrecognized.example/e/example",
+        "https://127.0.0.1/e/example",
+        "https://sufgbva.com/e/other",
+        "https://sufgbva.com:8443/e/example",
+        "http://sufgbva.com/e/example",
+    ] {
+        let html = format!("<script>var MIRROR = '{candidate}';</script>");
+        assert!(hosters::vidara_mirror(&page, &Document::from(html.as_str())).is_none());
+    }
+}
+
+#[tokio::test]
+#[ignore = "consulta el reproductor público de un episodio de Poseidon HD2"]
+async fn poseidon_live_episode_opens_on_the_final_vidara_host() {
+    let site = umd_providers::Site::parse("poseidon-hd2").unwrap();
+    let mut provider = umd_providers::Provider::open(site).await.unwrap();
+    let sources = provider
+        .cinema_streams("serie/103540/percy-jackson-y-los-dioses-del-olimpo", Some(3), "4")
+        .await
+        .unwrap();
+    assert!(sources[0]["label"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("vidara"));
+    let wrapper = Url::parse(sources[0]["url"].as_str().unwrap()).unwrap();
+    let address = provider_web_address(wrapper.clone()).await.unwrap();
+    assert_eq!(address.host_str(), Some("sufgbva.com"));
+    let mut browser = Some(wrapper.clone());
+    let referer = crate::providers::provider_referer("poseidon-hd2");
+    let result = resolve_pages(wrapper, referer, &mut browser, load_page).await;
+    if result.is_err() {
+        assert_eq!(browser, Some(address.clone()));
+    }
+    let response = fetch_response(address, Duration::from_secs(10), None, None, None, RequestKind::Page)
+        .await
+        .unwrap();
+    assert!(bounded_text(response, 2 * 1024 * 1024)
+        .await
+        .unwrap()
+        .contains("jwplayer"));
+}
+
+#[tokio::test]
 async fn resolves_public_wrapper_to_videojs_dash_with_subtitles() {
     let wrapper = Url::parse("https://upzone.to/e/title").unwrap();
     let stream=resolve_pages(wrapper, None, &mut None, async |url,_parent| {

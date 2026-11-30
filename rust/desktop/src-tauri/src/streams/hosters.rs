@@ -101,19 +101,78 @@ pub(super) fn alternate_player(url: &Url) -> bool {
                 "moflix-stream.link",
             ],
         ) || (matches_host(url, &["embedshortener.co"]) && url.path().starts_with("/e/"))
+            || vidara_primary(url)
+            || vidara_mirror_player(url)
             || matches_host(url, VOE)
             || poseidon_player(url))
 }
 
-fn poseidon_player(url: &Url) -> bool {
-    matches_host(url, &["poseidonhd2.co"])
-        && url
-            .host_str()
-            .is_some_and(|host| host.starts_with("player."))
+pub(super) fn poseidon_player(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("player.poseidonhd2.co")
+        && (url.path() == "/player.php" || url.path().starts_with("/player/"))
+        && super::web_url(url)
+}
+
+pub(super) fn poseidon_title_page(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(url.host_str(), Some("poseidonhd2.co" | "www.poseidonhd2.co"))
+        && (url.path().starts_with("/pelicula/") || url.path().starts_with("/serie/"))
+        && super::web_url(url)
+}
+
+fn vidara_embed(url: &Url, host: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
+        && url.port().is_none()
+        && super::web_url(url)
+        && url.path().strip_prefix("/e/").is_some_and(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}
+
+pub(super) fn vidara_primary(url: &Url) -> bool {
+    vidara_embed(url, "vidara.to")
+}
+
+fn vidara_mirror_player(url: &Url) -> bool {
+    vidara_embed(url, "sufgbva.com")
+}
+
+pub(super) fn vidara_mirror_target(page: &Url, next: &Url) -> bool {
+    vidara_primary(page) && vidara_mirror_player(next) && next.path() == page.path()
+}
+
+pub(super) fn vidara_mirror(page: &Url, doc: &Document) -> Option<Url> {
+    if !vidara_primary(page) {
+        return None;
+    }
+    static MIRROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b(?:var|let|const)\s+MIRROR\s*=\s*["'](https://[^"'<>]+)["']"#).unwrap()
+    });
+    for script in scripts(doc) {
+        let cleaned = COMMENTS.replace_all(&script, "");
+        if let Some(target) = MIRROR
+            .captures_iter(&cleaned)
+            .filter_map(|candidate| Url::parse(&candidate[1]).ok())
+            .find(|target| vidara_mirror_target(page, target))
+        {
+            return Some(target);
+        }
+    }
+    None
 }
 
 pub(super) fn approved_delegate(page: &Url, next: &Url) -> bool {
-    (poseidon_player(page) && alternate_player(next))
+    let known_embed = next.scheme() == "https"
+        && super::web_url(next)
+        && matches!(next.path().split('/').nth(1), Some("e" | "v" | "embed"))
+        && known(next);
+    (poseidon_player(page) && (alternate_player(next) || known_embed))
         || (matches_host(page, VOE) && matches_host(next, VOE) && alternate_player(next))
 }
 

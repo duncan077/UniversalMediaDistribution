@@ -696,6 +696,7 @@ pub(crate) fn cinema_video_links(
     let doc = Document::from(html);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut poseidon_order = BTreeMap::new();
     let mut push = |url: Url, embed: bool, custom_label: Option<String>| {
         if out.len() >= 100 || !seen.insert(url.clone()) {
             return;
@@ -773,7 +774,19 @@ pub(crate) fn cinema_video_links(
                             _ => 3,
                         });
                         for (_, servers) in languages {
-                            collect_next_data_embeds(servers, base, 0, &mut embeds);
+                            if let Some(servers) = servers.as_array() {
+                                let mut ordered: Vec<_> = servers.iter().take(200).collect();
+                                ordered.sort_by_key(|server| {
+                                    !server["cyberlocker"]
+                                        .as_str()
+                                        .is_some_and(|name| name.eq_ignore_ascii_case("vidara"))
+                                });
+                                for server in ordered {
+                                    collect_next_data_embeds(server, base, 1, &mut embeds);
+                                }
+                            } else {
+                                collect_next_data_embeds(servers, base, 0, &mut embeds);
+                            }
                         }
                     } else {
                         collect_next_data_embeds(videos, base, 0, &mut embeds);
@@ -783,6 +796,12 @@ pub(crate) fn cinema_video_links(
                 collect_next_data_embeds(&v, base, 0, &mut embeds);
             }
             for (url, label) in embeds {
+                if site == Some(Cinema::Poseidon) {
+                    let position = poseidon_order.len();
+                    poseidon_order
+                        .entry(url.as_str().to_owned())
+                        .or_insert(position);
+                }
                 push(url, true, label);
             }
         }
@@ -811,6 +830,15 @@ pub(crate) fn cinema_video_links(
 
     if base.scheme() == "https" {
         out.push(super::site_player(base.clone()));
+    }
+    if !poseidon_order.is_empty() {
+        out.sort_by_key(|row| {
+            row["url"]
+                .as_str()
+                .and_then(|url| poseidon_order.get(url))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
     }
     if out.is_empty() {
         return Err(Failure::new("unsupported"));
@@ -848,18 +876,23 @@ mod directory_tests {
         let base =
             Url::parse("https://www.poseidonhd2.co/serie/10/demo/temporada/2/episodio/1").unwrap();
         let html = r#"
+            <button data-url="https://player.poseidonhd2.co/player.php?h=la">1. VOE - HD</button>
             <script id="__NEXT_DATA__" type="application/json">
             {"props":{"pageProps":{"episode":{"videos":{
                 "english":[{"cyberlocker":"VIDHIDE","result":"https://player.poseidonhd2.co/player.php?h=en"}],
-                "latino":[{"cyberlocker":"VOE","result":"https://player.poseidonhd2.co/player.php?h=la"}]
+                "latino":[
+                    {"cyberlocker":"VOE","result":"https://player.poseidonhd2.co/player.php?h=la"},
+                    {"cyberlocker":"Vidara","result":"https://player.poseidonhd2.co/player.php?h=vidara"}
+                ]
             },"downloads":[{"cyberlocker":"Download","result":"https://player.poseidonhd2.co/download.php?h=dl"}]}}}}
             </script>
         "#;
         let streams = cinema_video_links(Some(Cinema::Poseidon), &base, html).unwrap();
-        assert_eq!(streams.len(), 3);
-        assert_eq!(streams[0]["url"], "https://player.poseidonhd2.co/player.php?h=la");
-        assert_eq!(streams[1]["url"], "https://player.poseidonhd2.co/player.php?h=en");
-        assert_eq!(streams[2], super::super::site_player(base));
+        assert_eq!(streams.len(), 4);
+        assert_eq!(streams[0]["url"], "https://player.poseidonhd2.co/player.php?h=vidara");
+        assert_eq!(streams[1]["url"], "https://player.poseidonhd2.co/player.php?h=la");
+        assert_eq!(streams[2]["url"], "https://player.poseidonhd2.co/player.php?h=en");
+        assert_eq!(streams[3], super::super::site_player(base));
     }
 
     #[test]
