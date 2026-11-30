@@ -501,6 +501,9 @@ impl Provider {
             .bytes_with_url(route, browser_http::PAGE_ACCEPT, 8 << 20)
             .await?;
         let text = String::from_utf8(bytes).map_err(|_| invalid())?;
+        if self.site == Site::Cinema(Cinema::TioPlus) && text.contains("img.sedoparking.com/") {
+            return Err(Failure { kind: "provider_unavailable", retry: 86400, status: None });
+        }
         Ok((text, url))
     }
     pub async fn page(&mut self, cursor: Option<&str>) -> Result<Page> {

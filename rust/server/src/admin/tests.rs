@@ -202,7 +202,7 @@ async fn request(
     )
 }
 #[tokio::test]
-async fn panel_runs_checkpointed_imports_and_preserves_manual_sources() {
+async fn panel_restarts_explicit_walks_from_page_one_and_preserves_manual_sources() {
     let items=(1..=501).map(|n|serde_json::from_value(json!({"syncId":uuid::Uuid::from_u128(n),"mediaType":"movie","subtype":"movie","name":format!("Título {n}"),"description":"Ficha nueva","thumbnailRef":"no-importar","units":[{"kind":"episode","displayNumber":"1","sources":[{"uri":"proveedor"}]}]})).unwrap()).collect();
     let doc = Arc::new(CatalogDocument::new(items));
     let addr = fixture(Router::new().route(
@@ -291,14 +291,14 @@ async fn panel_runs_checkpointed_imports_and_preserves_manual_sources() {
     drop(app);
     drop(state);
     let restart = setup(&dir, addr, EXTERNAL);
+    let app = crate::router(restart.clone());
     assert_eq!(
-        restart
-            .admin
-            .scrape_once(restart.catalog.clone())
+        request(&app, "/crawl", true, "POST", json!({"providerId":EXTERNAL,"pages":2}))
             .await
-            .unwrap(),
-        0
+            .0,
+        202
     );
+    restart.admin.finish_manual().await.unwrap();
     let summary = restart.catalog.crawl_summary().unwrap();
     assert_eq!(summary.0, 501);
     let item = serde_json::to_value(
@@ -319,15 +319,13 @@ async fn panel_runs_checkpointed_imports_and_preserves_manual_sources() {
         json!([{"uri":"manual-episodio"}])
     );
     assert_eq!(
-        restart
-            .admin
-            .scrape_once(restart.catalog.clone())
+        request(&app, "/crawl", true, "POST", json!({"providerId":EXTERNAL,"pages":2}))
             .await
-            .unwrap(),
-        0
+            .0,
+        202
     );
+    restart.admin.finish_manual().await.unwrap();
     assert_eq!(restart.catalog.crawl_summary().unwrap(), summary);
-    let app = crate::router(restart);
     let (status, data) = request(&app, "", true, "GET", Value::Null).await;
     assert_eq!(status, 200);
     assert_eq!(data["catalog"]["titles"], 501);
@@ -354,6 +352,53 @@ async fn panel_runs_checkpointed_imports_and_preserves_manual_sources() {
     assert!(second["items"][0]["id"].as_i64().unwrap() < cursor);
 }
 #[tokio::test]
+async fn crawl_defaults_to_fresh_titles_and_limits_explicit_pages_per_run() {
+    use std::{collections::HashMap, sync::{Arc, Mutex}};
+    const FRAMEX: &str = "framextv";
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let home = calls.clone();
+    let discover = calls.clone();
+    let details = calls.clone();
+    let addr = fixture(Router::new()
+        .route("/api/home", get(move || {
+            home.lock().unwrap().push("home".to_owned());
+            async { Json(json!({"success":true,"hero":{"id":10,"type":"movie","title":"New release"}})) }
+        }))
+        .route("/api/discover", get(move |Query(query): Query<HashMap<String, String>>| {
+            let page = query["page"].parse::<u32>().unwrap();
+            discover.lock().unwrap().push(format!("page:{page}"));
+            async move { Json(json!({"success":true,"totalPages":1001,"results":[
+                {"id":20+page,"type":"movie","title":format!("Directory title {page}")}
+            ]})) }
+        }))
+        .route("/api/details", get(move |Query(query): Query<HashMap<String, String>>| {
+            let id = query["id"].parse::<u32>().unwrap();
+            details.lock().unwrap().push(format!("title:{id}"));
+            async move { Json(json!({"success":true,"id":id,"type":"movie","title":format!("Film {id}")})) }
+        }))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = setup(&dir, addr, FRAMEX);
+    let mut config = state.admin.0.config.clone();
+    config.pages = 0;
+    state.admin = Admin::configured(dir.path(), config).unwrap();
+    {
+        let db = state.admin.db().unwrap();
+        db.execute("UPDATE providers SET interval=0,cursor='movie:501',kind='network',retry=?1 WHERE id=?2", params![now()+3600,FRAMEX]).unwrap();
+        db.execute("INSERT INTO events(time,level,provider,stage,status,message) VALUES(?1,'error',?2,'discovery','network','page 501')", params![now(),FRAMEX]).unwrap();
+        db.execute("INSERT INTO titles(provider,external,preview) VALUES(?1,'movie/999','{}')", [FRAMEX]).unwrap();
+    }
+    assert_eq!(state.admin.scrape_once(state.catalog.clone()).await.unwrap(), 0);
+    assert_eq!(calls.lock().unwrap().as_slice(), ["home", "title:10"]);
+
+    let app = crate::router(state.clone());
+    assert_eq!(request(&app, "/crawl", true, "POST", json!({"providerId":FRAMEX,"pages":1001})).await.0, 400);
+    assert_eq!(request(&app, "/crawl", true, "POST", json!({"providerId":FRAMEX,"pages":2})).await.0, 202);
+    state.admin.finish_manual().await.unwrap();
+    assert_eq!(calls.lock().unwrap().as_slice(), ["home", "title:10", "page:1", "page:2", "title:21", "title:22"]);
+    assert_eq!(state.catalog.crawl_summary().unwrap().0, 3);
+}
+
+#[tokio::test]
 async fn manual_retry_respects_throttling_after_restart() {
     let addr = fixture(Router::new().route(
         "/current",
@@ -368,7 +413,7 @@ async fn manual_retry_respects_throttling_after_restart() {
     let (lock, run) = s.admin.begin().unwrap().unwrap();
     assert_eq!(
         s.admin
-            .execute(s.catalog, &run, lock, Some(EXTERNAL.into()), true)
+            .execute(s.catalog, &run, lock, Some(EXTERNAL.into()), true, 0)
             .await
             .unwrap(),
         "completed"

@@ -199,6 +199,8 @@ impl Provider {
         })
     }
     pub(super) async fn framex_page(&mut self, cursor: Option<&str>) -> Result<Page> {
+        // The upstream advertises more pages than it serves through TMDb.
+        const DISCOVER_PAGE_LIMIT: u32 = 500;
         let (kind, n) = cursor
             .unwrap_or("movie:1")
             .split_once(':')
@@ -206,7 +208,7 @@ impl Provider {
         let page = n
             .parse::<u32>()
             .ok()
-            .filter(|v| (1..=100000).contains(v))
+            .filter(|v| (1..=DISCOVER_PAGE_LIMIT).contains(v))
             .ok_or_else(invalid)?;
         if !matches!(kind, "movie" | "tv") {
             return Err(invalid());
@@ -217,7 +219,7 @@ impl Provider {
         let total = integer(&v["totalPages"])
             .filter(|v| (1..=100000).contains(v))
             .ok_or_else(invalid)?;
-        let next = if i64::from(page) < total {
+        let next = if i64::from(page) < total.min(i64::from(DISCOVER_PAGE_LIMIT)) {
             Some(format!("{kind}:{}", page + 1))
         } else {
             (kind == "movie").then(|| "tv:1".into())

@@ -286,6 +286,28 @@ async fn framex_carries_dash_subtitles_and_an_explicit_site_player() {
 }
 
 #[tokio::test]
+async fn framex_switches_sections_at_the_upstream_page_limit() {
+    let router = Router::new().route("/api/discover", get(|Query(q): Query<HashMap<String, String>>| async move {
+        assert_eq!(q["page"], "500");
+        Json(json!({"success":true,"totalPages":1001,"results":[{"type":q["type"],"id":12,"title":"Fixture"}]}))
+    }));
+    let mut provider = source("framextv", router).await;
+    assert_eq!(provider.page(Some("movie:500")).await.unwrap().next.as_deref(), Some("tv:1"));
+    assert!(provider.page(Some("tv:500")).await.unwrap().next.is_none());
+    assert!(provider.page(Some("movie:501")).await.is_err());
+}
+
+#[tokio::test]
+async fn tioplus_recognizes_a_parked_domain_as_unavailable() {
+    let router = Router::new().route("/peliculas", get(|| async {
+        r#"<title>Recursos e información</title><img src="https://img.sedoparking.com/images/js_preloader.gif">"#
+    }));
+    let mut provider = source("pelisplus-to", router).await;
+    let error = provider.page(None).await.err().unwrap();
+    assert_eq!((error.kind, error.retry), ("provider_unavailable", 86400));
+}
+
+#[tokio::test]
 async fn tioplus_movie_directory_hands_over_to_series_and_returns_a_playable_source() {
     let router = Router::new()
         .route(

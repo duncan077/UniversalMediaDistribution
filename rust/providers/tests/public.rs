@@ -9,7 +9,13 @@ async fn public_catalog_and_title() {
         jobs.spawn(async move {
             let run = async {
                 let mut source = Provider::open(Site::parse(&id).unwrap()).await?;
-                let page = source.page(None).await?;
+                let page = match source.page(None).await {
+                    Err(error) if id == "pelisplus-to" && error.kind == "provider_unavailable" => {
+                        println!("{id}: dominio estacionado");
+                        return Ok(());
+                    }
+                    result => result?,
+                };
                 assert!(!page.items.is_empty());
                 println!("{id}: directorio con {} entradas", page.items.len());
                 let item = source.detail(&page.items[0]).await?;
@@ -42,4 +48,32 @@ async fn public_catalog_and_title() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[tokio::test]
+#[ignore = "consulta películas y episodios públicos de Poseidon HD2"]
+async fn poseidon_movie_and_episode_list_playback_sources() {
+    let mut source = Provider::open(Site::parse("poseidon-hd2").unwrap()).await.unwrap();
+    for (route, season, number) in [
+        ("pelicula/454639/amos-del-universo", None, "1"),
+        ("serie/103540/percy-jackson-y-los-dioses-del-olimpo", Some(3), "4"),
+    ] {
+        let streams = source.cinema_streams(route, season, number).await.unwrap();
+        let embeds: Vec<_> = streams.iter().filter(|stream| stream["embed"] == true).collect();
+        assert!(!embeds.is_empty(), "sin opciones de video para {route}");
+        assert!(embeds.iter().all(|stream| {
+            stream["url"].as_str().is_some_and(|url| !url.contains("/download.php"))
+        }));
+        println!("{route}: {} opciones de video", embeds.len());
+    }
+}
+
+#[tokio::test]
+#[ignore = "consulta un episodio público de DoramasFlix"]
+async fn doramas_episode_lists_declared_players() {
+    let mut source = Provider::open(Site::Doramas).await.unwrap();
+    let streams = source.doramas_streams("doramas-online/love-in-disguise", Some(1), "1").await.unwrap();
+    assert!(streams.iter().any(|stream| stream["embed"] == true));
+    assert_eq!(streams.last().unwrap()["external"], true);
+    println!("DoramasFlix: {} enlaces de video y reproductor del sitio", streams.len() - 1);
 }

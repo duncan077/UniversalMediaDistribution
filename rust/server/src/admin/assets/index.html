@@ -35,9 +35,10 @@
       </div>
       <section class="panel">
         <h2>Ejecutar scraper</h2>
-        <p class="muted">Actualiza un proveedor o todos los habilitados sin cron. Continúa en segundo plano aunque cierres esta página, respetando el intervalo guardado de cada proveedor, hasta vaciar la cola o alcanzar el tiempo máximo de ejecución.</p>
+        <p class="muted">Consulta las novedades de cada proveedor o su primera página. Para recorrer el catálogo desde el inicio, indicá cuántas páginas querés revisar. La ejecución continúa en segundo plano y respeta el intervalo de cada proveedor.</p>
         <form id="crawl-form" class="actions">
           <label>Proveedor <select id="crawl-provider"><option value="">Todos los habilitados</option></select></label>
+          <label>Páginas por proveedor <input id="crawl-pages" type="number" min="1" max="1000" step="1" placeholder="Novedades"></label>
           <label class="check"><input id="crawl-retry" type="checkbox"> Reintentar fallos pendientes</label>
           <button id="crawl-start" type="submit">Ejecutar scraper</button>
         </form>
@@ -70,7 +71,7 @@
         <p id="interval-message" role="status" aria-live="polite"></p>
         <div class="table-scroll" tabindex="0" aria-label="Estado de los proveedores">
           <table>
-            <thead><tr><th>Proveedor</th><th>Estado</th><th>Descubiertos / cargados</th><th>Pendientes / fallidos</th><th>Catálogo inicial</th><th>Intervalo (s)</th><th>Último intento</th><th>Último éxito</th><th>Próximo reintento</th></tr></thead>
+            <thead><tr><th>Proveedor</th><th>Estado</th><th>Descubiertos / cargados</th><th>Pendientes / fallidos</th><th>Último recorrido</th><th>Intervalo (s)</th><th>Último intento</th><th>Último éxito</th><th>Próximo reintento</th></tr></thead>
             <tbody id="providers"></tbody>
           </table>
         </div>

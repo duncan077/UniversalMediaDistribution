@@ -1,6 +1,6 @@
 use super::*;
 use dom_query::Document;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 // URLs are read from the same public sitemaps the website advertises in robots.txt.
 // Associate an episode only when the complete series slug and both coordinates match.
@@ -254,6 +254,82 @@ impl Provider {
     }
 }
 
+pub(super) fn flight_video_links(base: &Url, html: &str) -> Vec<Value> {
+    let doc = Document::from(html);
+    let mut flight = String::new();
+    for script in doc.select("script:not([src])").iter() {
+        let raw = script.text();
+        let Some(payload) = raw
+            .trim()
+            .trim_end_matches(';')
+            .strip_prefix("self.__next_f.push(")
+            .and_then(|s| s.strip_suffix(')'))
+        else {
+            continue;
+        };
+        if let Ok((1, chunk)) = serde_json::from_str::<(u8, String)>(payload) {
+            flight.push_str(&chunk);
+        }
+    }
+    let records: Vec<_> = flight
+        .lines()
+        .filter_map(|line| {
+            let (id, row) = line.split_once(':')?;
+            if id.is_empty()
+                || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                || !["\"initialLinks\"", "\"listServers\"", "\"listLanguages\""]
+                    .iter()
+                    .any(|key| row.contains(key))
+            {
+                return None;
+            }
+            let mut value: Value = serde_json::from_str(row).ok()?;
+            let frame = value.as_array_mut()?;
+            if frame.first()?.as_str() != Some("$") {
+                return None;
+            }
+            let props = frame.get_mut(3)?;
+            props.is_object().then(|| props.take())
+        })
+        .collect();
+    let names = |key: &str| -> BTreeMap<String, &str> {
+        records
+            .iter()
+            .flat_map(|props| props["data"][key].as_array().into_iter().flatten())
+            .filter_map(|row| Some((string(&row["code_flix"])?, row["name"].as_str()?)))
+            .collect()
+    };
+    let servers = names("listServers");
+    let languages = names("listLanguages");
+    let mut seen = HashSet::new();
+    let address = |raw: &str| {
+        let raw = raw.trim();
+        (raw.starts_with("https://") || raw.starts_with('/')).then_some(())?;
+        base.join(raw)
+            .ok()
+            .filter(|u| u.scheme() == "https" && umd_core::public_url::web_url(u))
+    };
+    records.iter().flat_map(|props| props["initialLinks"].as_array().into_iter().flatten())
+        .filter_map(|link| {
+            let url = address(link["link"].as_str()?)?;
+            if !seen.insert(url.clone()) {
+                return None;
+            }
+            let name = string(&link["server"]).and_then(|id| servers.get(&id).copied()).unwrap_or("Servidor");
+            let label = match string(&link["lang"]).and_then(|id| languages.get(&id).copied()) {
+                Some(language) => format!("{name} · {language}"),
+                None => name.into(),
+            };
+            let tracks: Vec<_> = link["subtitles"].as_array().into_iter().flatten().take(32).filter_map(|sub| {
+                let url = address(sub["origin"].as_str()?)?;
+                Some(json!({"url":url.as_str(), "language":sub["language_code"], "label":sub["label"]}))
+            }).collect();
+            let hls = url.path().ends_with(".m3u8");
+            Some(json!({"url":url.as_str(), "embed":!hls && !url.path().ends_with(".mp4"), "hls":hls,
+                "label":label, "tracks":tracks}))
+        }).take(100).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +345,29 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].external_id, "doramas-online/serie");
         assert_eq!(entries[0].preview["name"], "Serie");
+    }
+
+    #[test]
+    fn reads_server_links_from_split_flight_records() {
+        let data = json!(["$", "$L1", null, {"data":{
+            "listLanguages":[{"code_flix":"38","name":"Latino"}],
+            "listServers":[{"code_flix":"1230","name":"Voe"}]
+        }}]);
+        let episode = json!(["$", "$L2", null, {"initialLinks":[
+            {"server":"1230","lang":"38","link":"https://embedshortener.co/e/test"},
+            {"server":"1230","lang":"38","link":"https://embedshortener.co/e/test"},
+            {"link":"https://127.0.0.1/e/invalid"},
+            {"link":"$L8"}
+        ]}]);
+        let first = format!("a:{data}\nb:");
+        let second = format!("{episode}\n");
+        let html = format!("<script>self.__next_f.push({})</script><script>self.__next_f.push({})</script>",
+            json!([1,first]), json!([1,second]));
+        let base = Url::parse("https://doramasflix.in/episodios/test-1x1").unwrap();
+        let sources = flight_video_links(&base, &html);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["url"], "https://embedshortener.co/e/test");
+        assert_eq!(sources[0]["label"], "Voe · Latino");
+        assert_eq!(sources[0]["embed"], true);
     }
 }

@@ -339,7 +339,10 @@ fn inline_seasons(
                             .map(|c| c[2].to_string())
                     });
                     if let Some(num) = num {
-                        let slug = e["slug"].as_str().or_else(|| e["slug"]["name"].as_str());
+                        let slug = e["url"]["slug"]
+                            .as_str()
+                            .or_else(|| e["slug"].as_str())
+                            .or_else(|| e["slug"]["name"].as_str());
                         let path = slug
                             .and_then(|s| {
                                 base.join(&format!(
@@ -581,8 +584,14 @@ impl Provider {
         cinema_video_links(Some(site), &url, &html)
     }
     pub(super) async fn public_video(&mut self, route: &str) -> Result<Vec<Value>> {
-        let url = self.base.join(route).map_err(|_| invalid())?;
-        let html = self.html(route).await?;
+        let (html, url) = self.html_with_url(route).await?;
+        if self.site == Site::Doramas {
+            let mut streams = super::doramas_public::flight_video_links(&url, &html);
+            if !streams.is_empty() {
+                streams.push(super::site_player(url));
+                return Ok(streams);
+            }
+        }
         public_video_links(&url, &html)
     }
 }
@@ -656,6 +665,7 @@ fn collect_next_data_embeds(
                         | "players"
                         | "servers"
                         | "latin"
+                        | "latino"
                         | "spanish"
                         | "english"
                         | "subtitled"
@@ -746,7 +756,32 @@ pub(crate) fn cinema_video_links(
     if !next_data.trim().is_empty() {
         if let Ok(v) = serde_json::from_str::<Value>(&next_data) {
             let mut embeds = Vec::new();
-            collect_next_data_embeds(&v, base, 0, &mut embeds);
+            if site == Some(Cinema::Poseidon) {
+                let props = &v["props"]["pageProps"];
+                let videos = ["episode", "thisMovie", "thisSerie"]
+                    .into_iter()
+                    .map(|key| &props[key]["videos"])
+                    .chain([&props["videos"]])
+                    .find(|value| value.is_object() || value.is_array());
+                if let Some(videos) = videos {
+                    if let Some(groups) = videos.as_object().filter(|m| m.values().any(Value::is_array)) {
+                        let mut languages: Vec<_> = groups.iter().collect();
+                        languages.sort_by_key(|(language, _)| match language.as_str() {
+                            "latino" | "latin" => 0,
+                            "spanish" => 1,
+                            "subtitled" => 2,
+                            _ => 3,
+                        });
+                        for (_, servers) in languages {
+                            collect_next_data_embeds(servers, base, 0, &mut embeds);
+                        }
+                    } else {
+                        collect_next_data_embeds(videos, base, 0, &mut embeds);
+                    }
+                }
+            } else {
+                collect_next_data_embeds(&v, base, 0, &mut embeds);
+            }
             for (url, label) in embeds {
                 push(url, true, label);
             }
@@ -754,7 +789,12 @@ pub(crate) fn cinema_video_links(
     }
 
     // Inline script JSON "link"/"result" server URLs
-    for script in doc.select("script:not([src])").iter() {
+    let scripts = if site == Some(Cinema::Poseidon) {
+        "script:not([src]):not(#__NEXT_DATA__)"
+    } else {
+        "script:not([src])"
+    };
+    for script in doc.select(scripts).iter() {
         let text = script.text();
         if text.is_empty() {
             continue;
@@ -781,6 +821,47 @@ pub(crate) fn cinema_video_links(
 #[cfg(test)]
 mod directory_tests {
     use super::*;
+
+    #[test]
+    fn poseidon_episode_routes_use_the_nested_url_slug_and_keep_legacy_ids() {
+        let base = Url::parse(Cinema::Poseidon.base()).unwrap();
+        let doc = Document::from(r#"
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"thisSerie":{"seasons":[{"number":2,"episodes":[
+                {"number":1,"url":{"slug":"series/10/demo/seasons/2/episodes/1"}},
+                {"number":2,"slug":{"name":"series/10/demo/seasons/2/episodes/2"}}
+            ]}]}}}}
+            </script>
+        "#);
+        let seasons = inline_seasons(Cinema::Poseidon, &doc, &base, "serie/10/demo").unwrap();
+        assert_eq!(seasons[&2].units.len(), 2);
+        for episode in ["1", "2"] {
+            assert_eq!(
+                seasons[&2].routes[episode],
+                format!("{base}serie/10/demo/temporada/2/episodio/{episode}")
+            );
+        }
+    }
+
+    #[test]
+    fn poseidon_keeps_video_servers_in_language_order_and_excludes_downloads() {
+        let base =
+            Url::parse("https://www.poseidonhd2.co/serie/10/demo/temporada/2/episodio/1").unwrap();
+        let html = r#"
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"episode":{"videos":{
+                "english":[{"cyberlocker":"VIDHIDE","result":"https://player.poseidonhd2.co/player.php?h=en"}],
+                "latino":[{"cyberlocker":"VOE","result":"https://player.poseidonhd2.co/player.php?h=la"}]
+            },"downloads":[{"cyberlocker":"Download","result":"https://player.poseidonhd2.co/download.php?h=dl"}]}}}}
+            </script>
+        "#;
+        let streams = cinema_video_links(Some(Cinema::Poseidon), &base, html).unwrap();
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0]["url"], "https://player.poseidonhd2.co/player.php?h=la");
+        assert_eq!(streams[1]["url"], "https://player.poseidonhd2.co/player.php?h=en");
+        assert_eq!(streams[2], super::super::site_player(base));
+    }
+
     #[test]
     fn legacy_directory_links_keep_their_canonical_title_ids() {
         let page = Document::from(

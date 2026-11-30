@@ -26,6 +26,7 @@ pub(super) const PROVIDERS: &[(&str, &str)] = &[
     ("umd-json-api", "Catálogo UMD externo"),
     (TORRENT_FEED, "Feed BitTorrent"),
 ];
+pub(super) const MAX_CRAWL_PAGES: u32 = 1_000;
 #[derive(Clone)]
 pub(super) struct Config {
     #[cfg(test)]
@@ -109,7 +110,7 @@ impl Config {
             disabled,
             bases,
             torrent_providers,
-            pages: number("UMD_CRAWLER_PAGES_PER_PROVIDER", 2, 1, 100)? as u32,
+            pages: number("UMD_CRAWLER_PAGES_PER_PROVIDER", 0, 0, u64::from(MAX_CRAWL_PAGES))? as u32,
             budget: Duration::from_secs(number("UMD_CRAWLER_MAX_MINUTES", 45, 1, 50)? * 60),
             operation: Duration::from_secs(operation),
             detail: Duration::from_secs(number(

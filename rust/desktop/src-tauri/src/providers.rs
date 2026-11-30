@@ -14,6 +14,7 @@ fn explain(err: umd_providers::Failure) -> String {
     match err.kind {
         "throttled" => format!("El proveedor pidió esperar {} segundos.", err.retry),
         "not_found" => "El título ya no está disponible.".into(),
+        "provider_unavailable" => "El dominio del proveedor ya no ofrece el catálogo.".into(),
         "network" => "No se pudo conectar con el proveedor.".into(),
         "challenge_or_access_denied" => "El proveedor denegó el acceso.".into(),
         "unsupported" => "El proveedor no ofreció una fuente compatible.".into(),

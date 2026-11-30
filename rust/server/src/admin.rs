@@ -353,10 +353,15 @@ async fn import_catalog(
 #[serde(rename_all = "camelCase")]
 struct Crawl {
     provider_id: Option<String>,
+    pages: Option<u32>,
     #[serde(default)]
     retry_failures: bool,
 }
 async fn start(State(s): State<ServerState>, Json(input): Json<Crawl>) -> ApiResult {
+    let pages = input.pages.unwrap_or(s.admin.0.config.pages);
+    if pages > source::MAX_CRAWL_PAGES {
+        return Err(bad(&format!("Podés solicitar hasta {} páginas por proveedor.", source::MAX_CRAWL_PAGES)));
+    }
     if let Some(id) = input.provider_id.as_deref() {
         if !s.admin.0.config.providers().any(|(known, _)| known == id) || s.admin.0.config.availability(id).is_some() {
             return Err(bad("Proveedor desconocido o sin configurar."));
@@ -380,6 +385,7 @@ async fn start(State(s): State<ServerState>, Json(input): Json<Crawl>) -> ApiRes
                 lock,
                 input.provider_id,
                 input.retry_failures,
+                pages,
             )
             .await
         {

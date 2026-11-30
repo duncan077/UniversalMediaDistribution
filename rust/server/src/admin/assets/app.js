@@ -8,7 +8,7 @@ const names = {
   disabled: "Deshabilitado", configuration_required: "Sin configurar", interrupted: "Interrumpido",
   failed: "Falló", cancelled: "Cancelado", budget_exhausted: "Tiempo agotado", already_running: "Ya en curso",
   timeout: "Tiempo de espera", throttled: "Límite del proveedor", network: "Conexión / HTTP",
-  not_found: "No encontrado", challenge_or_access_denied: "Acceso bloqueado / CAPTCHA",
+  not_found: "No encontrado", provider_unavailable: "Proveedor no disponible", challenge_or_access_denied: "Acceso bloqueado / CAPTCHA",
   parse_or_storage_error: "Lectura / almacenamiento", unsupported: "No compatible",
   info: "Información", warning: "Advertencia", error: "Error", started: "Iniciado", stopping: "Deteniendo",
   updates: "Novedades", discovery: "Catálogo", detail: "Detalle", provider: "Proveedor", run: "Ejecución",
@@ -65,7 +65,7 @@ async function api(path, { method = "GET", body } = {}) {
   return response.json();
 }
 function crawlControls() {
-  for (const id of ["crawl-start", "crawl-provider", "crawl-retry"]) byId(id).disabled = crawlerRunning || submittingCrawl;
+  for (const id of ["crawl-start", "crawl-provider", "crawl-pages", "crawl-retry"]) byId(id).disabled = crawlerRunning || submittingCrawl;
   text("crawl-start", submittingCrawl ? "Iniciando…" : crawlerRunning ? "Scraper en curso" : "Ejecutar scraper");
 }
 function renderSnapshot(data) {
@@ -142,7 +142,7 @@ function renderProviderRows(data) {
     }
     cell(row, `${number.format(provider.discovered)} / ${number.format(provider.loaded)}`);
     cell(row, `${number.format(provider.due)} / ${number.format(provider.failedTitles)}`);
-    cell(row, provider.backfillComplete ? "Recorrido" : "Pendiente / en progreso");
+    cell(row, provider.backfillComplete ? "Completo" : provider.lastDiscovery ? "Parcial" : "Sin recorrido");
     const controls = document.createElement("div"); controls.className = "interval-controls";
     const input = document.createElement("input"); input.type = "number"; input.min = "1"; input.max = "60"; input.step = "1";
     input.ariaLabel = `Intervalo en segundos de ${provider.name}`;
@@ -237,10 +237,11 @@ byId("crawl-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (submittingCrawl || crawlerRunning || !token) return;
   const session = generation;
+  const pages = byId("crawl-pages").valueAsNumber || 0;
   submittingCrawl = true; crawlControls(); text("crawl-message", "Solicitando ejecución…");
   try {
     const providerId = byId("crawl-provider").value || null;
-    const result = await api("/crawl", { method: "POST", body: { providerId, retryFailures: byId("crawl-retry").checked } });
+    const result = await api("/crawl", { method: "POST", body: { providerId, pages, retryFailures: byId("crawl-retry").checked } });
     if (session !== generation) return;
     followedRun = result.runId;
     crawlerRunning = true; poll();

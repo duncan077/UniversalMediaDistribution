@@ -100,7 +100,8 @@ pub(super) fn alternate_player(url: &Url) -> bool {
                 "byselapuix.com",
                 "moflix-stream.link",
             ],
-        ) || matches_host(url, VOE)
+        ) || (matches_host(url, &["embedshortener.co"]) && url.path().starts_with("/e/"))
+            || matches_host(url, VOE)
             || poseidon_player(url))
 }
 
