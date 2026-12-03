@@ -27,7 +27,7 @@ pub use delta::*;
 pub use profiles::*;
 pub use store::*;
 pub use thumbnails::{
-    CatalogThumbnailUrls, CATALOG_THUMBNAIL_IMAGES, CATALOG_THUMBNAIL_PREFIX,
+    is_provider_artwork_placeholder, CatalogThumbnailUrls, CATALOG_THUMBNAIL_IMAGES, CATALOG_THUMBNAIL_PREFIX,
     MAX_PORTABLE_THUMBNAIL_BYTES, PORTABLE_THUMBNAIL_DIMENSIONS,
 };
 pub use user_state::*;

@@ -620,17 +620,9 @@ impl Provider {
         } else {
             json!(desc)
         };
-        let raw_thumb = doc
-            .select("meta[property='og:image']")
-            .attr("content")
-            .or_else(|| {
-                let img = doc
-                    .select(".book-thumbnail img,.element-image img,.poster img")
-                    .first();
-                img.attr("data-src").or_else(|| img.attr("src"))
-            })
-            .map(|s| s.to_string());
-        if let Some(thumb) = artwork_url(&self.base, raw_thumb.as_deref())
+        let og_image = doc.select("meta[property='og:image']").attr("content");
+        if let Some(thumb) = artwork_url(&self.base, og_image.as_deref())
+            .or_else(|| image_artwork(&self.base, &doc, ".book-thumbnail img,.element-image img,.poster img"))
             .or_else(|| artwork_url(&self.base, e.preview["thumbnailRef"].as_str()))
         {
             item["thumbnailRef"] = json!(thumb);

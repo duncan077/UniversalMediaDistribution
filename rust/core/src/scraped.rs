@@ -78,6 +78,7 @@ fn project(obj: &Map<String, Value>, kind: &str) -> Map<String, Value> {
         "item" => {
             copy_ref(obj, &mut out, "thumbnailRef", true);
             copy_ref(obj, &mut out, "backdropRef", true);
+            out.retain(|key, value| !placeholder_artwork_field(key, value));
         }
         "unit" | "season" => {
             copy_ref(obj, &mut out, "thumbnailRef", true);
@@ -113,6 +114,12 @@ fn project(obj: &Map<String, Value>, kind: &str) -> Map<String, Value> {
         children(obj, &mut out, "credits", "credit");
     }
     out
+}
+
+fn placeholder_artwork_field(key: &str, value: &Value) -> bool {
+    matches!(key, "thumbnailRef" | "backdropRef")
+        && value.as_str().and_then(|source| url::Url::parse(source.trim()).ok())
+            .is_some_and(|url| crate::is_provider_artwork_placeholder(&url))
 }
 pub fn catalog_metadata_only(mut item: CatalogItem) -> CatalogItem {
     let object = item.metadata.into_iter().collect();
@@ -560,6 +567,7 @@ impl CatalogStore {
                         && url.username().is_empty()
                         && url.password().is_none()
                         && url.host_str().is_some()
+                        && !crate::is_provider_artwork_placeholder(&url)
                 } else {
                     !raw.starts_with("//")
                         && !raw.contains('\\')
@@ -600,6 +608,7 @@ impl CatalogStore {
         let previous = Self::item_from(&tx, id)?;
         let mut merged = if let Some(old) = &previous {
             let mut item = old.clone();
+            item.metadata.retain(|key, value| !placeholder_artwork_field(key, value));
             if item.name.trim().is_empty() && !clean.name.trim().is_empty() {
                 item.name = clean.name;
             }
@@ -776,6 +785,7 @@ impl CatalogStore {
                 item.name = old.name.clone();
             }
             let mut metadata = old.metadata.clone();
+            metadata.retain(|key, value| !placeholder_artwork_field(key, value));
             let existing_known_status = old
                 .metadata
                 .get("publicationStatus")
@@ -786,6 +796,14 @@ impl CatalogStore {
                     && existing_known_status
                     && v.as_str()
                         .is_some_and(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("unknown"))
+                {
+                    continue;
+                }
+                // Seriesflix lists portrait covers separately from the wide image on the detail page.
+                if provider == "seriesflix" && k == "thumbnailRef"
+                    && metadata.get(&k).and_then(Value::as_str).is_some_and(|url| !url.is_empty())
+                    && v.as_str().and_then(|url| url::Url::parse(url).ok())
+                        .is_some_and(|url| url.path().starts_with("/b/v2/"))
                 {
                     continue;
                 }
@@ -813,6 +831,24 @@ impl CatalogStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn seriesflix_refresh_replaces_its_logo_and_preserves_a_valid_portrait() {
+        let store = CatalogStore::in_memory().unwrap();
+        let make = |cover| serde_json::from_value::<CatalogItem>(json!({
+            "name":"Demo", "mediaType":"movie", "subtype":"series", "thumbnailRef":cover,
+        })).unwrap();
+        let logo = "https://s.seriesflixhd.cfd/series/imgs/seriesflixl.png";
+        let background = "https://s.seriesflixhd.cfd/b/v2/w1/background.webp";
+        let poster = "https://s.seriesflixhd.cfd/p/v2/w0/poster.webp";
+        store.import(&CatalogDocument::new(vec![make(logo)]), false).unwrap();
+        let id = make(logo).id().unwrap();
+        assert!(store.merge_scraped("seriesflix", "serie/demo/", make(background)).unwrap());
+        assert!(store.merge_scraped("seriesflix", "serie/demo/", make(poster)).unwrap());
+        assert!(!store.merge_scraped("seriesflix", "serie/demo/", make(logo)).unwrap());
+        assert!(!store.merge_scraped("seriesflix", "serie/demo/", make(background)).unwrap());
+        assert_eq!(store.thumbnail_source(id).unwrap().as_deref(), Some(poster));
+    }
 
     #[test]
     fn remakes_need_edition_evidence_and_keep_server_identity_after_reopening() {

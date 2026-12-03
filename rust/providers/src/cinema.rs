@@ -157,7 +157,7 @@ pub(super) fn clean_card_title(raw: &str) -> String {
 }
 
 pub(super) fn cards(links: &[Link], site: Cinema) -> Vec<Entry> {
-    dedup(links.iter().filter_map(|l| {
+    let entries = links.iter().filter_map(|l| {
         let path = l.url.path().trim_start_matches('/');
         let sub = kind(path)?;
         let name = clean_card_title(&l.label);
@@ -180,7 +180,49 @@ pub(super) fn cards(links: &[Link], site: Cinema) -> Vec<Entry> {
                 "releaseYear": l.year
             }),
         })
-    }))
+    });
+    let mut positions = std::collections::HashMap::<String, usize>::new();
+    let mut result: Vec<Entry> = Vec::new();
+    for entry in entries {
+        if let Some(&index) = positions.get(&entry.external_id) {
+            for key in ["thumbnailRef", "releaseYear"] {
+                if result[index].preview[key].is_null() && !entry.preview[key].is_null() {
+                    result[index].preview[key] = entry.preview[key].clone();
+                }
+            }
+        } else {
+            positions.insert(entry.external_id.clone(), result.len());
+            result.push(entry);
+        }
+    }
+    result
+}
+
+fn detail_artwork(
+    site: Cinema,
+    base: &Url,
+    doc: &Document,
+    preview: &Value,
+) -> (Option<String>, Option<String>) {
+    let image = |selector: &str| image_artwork(base, doc, selector);
+    let meta = |selector: &str| artwork_url(base, doc.select(selector).attr("content").as_deref());
+    let backdrop = if site == Cinema::Seriesflix {
+        image("article.TPost.A .Image img.TPostBg")
+    } else {
+        artwork_url(base, doc.select("[data-backdrop]").attr("data-backdrop").as_deref())
+    }.or_else(|| meta("meta[name='twitter:image']"))
+     .or_else(|| artwork_url(base, preview["backdropRef"].as_str()));
+    let cover = (site == Cinema::Pelisflix).then(|| image("img[itemprop='image']")).flatten()
+        .or_else(|| meta("meta[property='og:image']"))
+        .filter(|url| site != Cinema::Seriesflix || backdrop.as_ref() != Some(url))
+        .or_else(|| image(if site == Cinema::Seriesflix {
+            "article.TPost.A .poster img, article.TPost.A .Image img:not(.TPostBg)"
+        } else {
+            ".poster img, .Image img, figure img"
+        }))
+        .or_else(|| artwork_url(base, preview["thumbnailRef"].as_str()))
+        .or_else(|| (site == Cinema::Seriesflix).then(|| backdrop.clone()).flatten());
+    (cover, backdrop)
 }
 
 pub(crate) fn cinema_cursor(site: Cinema, cursor: Option<&str>) -> Result<(&'static str, u32)> {
@@ -499,24 +541,7 @@ impl Provider {
                         .map(|p| tidy(&p.text()))
                         .find(|s| s.len() >= 40)
                 });
-            let raw_thumb = doc
-                .select("meta[property='og:image']")
-                .attr("content")
-                .or_else(|| {
-                    let img = doc.select(".poster img, .Image img, figure img").first();
-                    img.attr("data-src").or_else(|| img.attr("src"))
-                })
-                .map(|s| s.to_string());
-            let thumb = artwork_url(&self.base, raw_thumb.as_deref())
-                .or_else(|| artwork_url(&self.base, e.preview["thumbnailRef"].as_str()));
-            let raw_backdrop = doc
-                .select("[data-backdrop]")
-                .first()
-                .attr("data-backdrop")
-                .or_else(|| doc.select("meta[name='twitter:image']").attr("content"))
-                .map(|s| s.to_string());
-            let backdrop = artwork_url(&self.base, raw_backdrop.as_deref())
-                .or_else(|| artwork_url(&self.base, e.preview["backdropRef"].as_str()));
+            let (thumb, backdrop) = detail_artwork(site, &self.base, &doc, &e.preview);
             let mut seen = HashSet::new();
             let genres: Vec<_> = links(&self.base, &doc)
                 .into_iter()
@@ -909,5 +934,37 @@ mod directory_tests {
             cards(&rows, Cinema::TioPlus)[0].external_id,
             "pelicula/test"
         );
+    }
+
+    #[test]
+    fn seriesflix_uses_the_title_poster_or_backdrop_instead_of_the_site_logo() {
+        let base = Url::parse(Cinema::Seriesflix.base()).unwrap();
+        let page = Document::from(r#"
+            <meta property="og:image" content="//s.seriesflixhd.cfd/series/imgs/seriesflixl.png">
+            <header><figure><img src="//s.seriesflixhd.cfd/series/imgs/seriesflixl.png"></figure></header>
+            <article class="TPost A"><div class="Image"><figure>
+              <img class="TPostBg" src="//s.seriesflixhd.cfd/b/v2/w1/backdrop.webp">
+            </figure></div></article>"#);
+        let listing = Document::from(r#"
+            <a href="/serie/demo/"><h2>Demo</h2></a>
+            <a href="/serie/demo/"><img data-src="//s.seriesflixhd.cfd/p/v2/w0/poster.webp"><h2>Demo</h2></a>"#);
+        let entries = cards(&links(&base, &listing), Cinema::Seriesflix);
+        assert_eq!(entries.len(), 1);
+        let (cover, backdrop) = detail_artwork(Cinema::Seriesflix, &base, &page, &entries[0].preview);
+        assert_eq!(cover.as_deref(), Some("https://s.seriesflixhd.cfd/p/v2/w0/poster.webp"));
+        assert_eq!(backdrop.as_deref(), Some("https://s.seriesflixhd.cfd/b/v2/w1/backdrop.webp"));
+        assert_eq!(detail_artwork(Cinema::Seriesflix, &base, &page, &Value::Null).0, backdrop);
+    }
+
+    #[test]
+    fn pelisflix_uses_the_title_photo_from_the_detail_page() {
+        let base = Url::parse(Cinema::Pelisflix.base()).unwrap();
+        let page = Document::from(r#"
+            <meta property="og:image" content="//s.pelisflixhd.love/plusdes/image/cover.jpg">
+            <img class="logo-image" src="//s.pelisflixhd.love/cat/logo-mini.png">
+            <img itemprop="image" src="//s.pelisflixhd.love/p/v2/w1/poster.webp">
+            <img class="poster" src="//s.pelisflixhd.love/p/v2/w1/recommendation.webp">"#);
+        assert_eq!(detail_artwork(Cinema::Pelisflix, &base, &page, &Value::Null).0.as_deref(),
+            Some("https://s.pelisflixhd.love/p/v2/w1/poster.webp"));
     }
 }

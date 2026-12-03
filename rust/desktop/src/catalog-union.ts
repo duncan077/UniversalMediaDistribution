@@ -6,12 +6,22 @@ export interface CatalogTitle {
   remoteId?: string;
 }
 
+function cachedCoverOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && url.pathname.startsWith("/api/v1/catalog/thumbnails/")) return url.origin;
+  } catch { /* A local or embedded cover has no server origin. */ }
+}
+
 function complement(local: CatalogItem, remote: CatalogItem): CatalogItem {
   const additions: Partial<CatalogItem> = {};
   for (const field of ["description", "thumbnailRef", "backdropRef", "releaseYear", "releaseDate", "publicationStatus"] as const) {
     const value = remote[field];
     const current = local[field];
-    if (value && (!current || (field === "publicationStatus" && current === "unknown"))) {
+    const currentOrigin = field === "thumbnailRef" ? cachedCoverOrigin(current) : undefined;
+    const refreshedCover = currentOrigin && currentOrigin === cachedCoverOrigin(value);
+    if (value && (!current || refreshedCover || (field === "publicationStatus" && current === "unknown"))) {
       Object.assign(additions, {[field]:value});
     }
   }

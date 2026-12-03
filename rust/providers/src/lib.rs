@@ -666,8 +666,18 @@ fn artwork_url(base: &Url, raw: Option<&str>) -> Option<String> {
             }
         }
     }
-    (url.scheme() == "https" && umd_core::public_url::web_url(&url)).then(|| url.to_string())
+    (url.scheme() == "https" && umd_core::public_url::web_url(&url)
+        && !umd_core::is_provider_artwork_placeholder(&url)).then(|| url.to_string())
 }
+
+fn image_artwork(base: &Url, doc: &dom_query::Document, selector: &str) -> Option<String> {
+    doc.select(selector).iter().find_map(|node| {
+        ["data-src", "src"].into_iter().find_map(|attr| {
+            artwork_url(base, node.attr(attr).as_deref())
+        })
+    })
+}
+
 fn canonical_number(s: &str) -> String {
     let trimmed = s.trim();
     if trimmed.is_empty() {

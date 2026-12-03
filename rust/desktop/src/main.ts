@@ -494,7 +494,7 @@ function artwork(item: CatalogItem, showBadge = false) {
   const cover = node("div", undefined, `cover media-${safeMediaClass(item.mediaType)}`);
   cover.dataset.tone = tone(item);
   cover.append(node("span", displayTitle(item), "cover-initial"), node("span", mediaLabel(item), "cover-kind"));
-  const url = safeImage(item.thumbnailRef);
+  const url = safeImage(item.thumbnailRef) ?? safeImage(item.backdropRef);
   if (url) {
     const image = node("img");
     image.alt = "";

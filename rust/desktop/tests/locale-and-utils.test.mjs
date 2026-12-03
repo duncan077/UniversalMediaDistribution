@@ -50,6 +50,16 @@ test("recent additions include local and online titles with one card per matched
   assert.deepEqual([...recentCatalog([local, saved], [], {}).keys()], ["local", "saved"]);
 });
 
+test("catalog union refreshes server artwork and preserves a cover chosen locally", () => {
+  const title = {syncId:"local", name:"Serie", mediaType:"movie", subtype:"series"};
+  const prefix = "https://catalog.example.org/api/v1/catalog/thumbnails/123/";
+  const remote = {...title, thumbnailRef: prefix + "new.jpg"};
+  for (const localCover of [prefix + "old.jpg", "https://images.example.org/manual.jpg"]) {
+    const match = unifyCatalog([{...title, thumbnailRef:localCover}], [remote], {}).get("local");
+    assert.equal(match.item.thumbnailRef, localCover.startsWith(prefix) ? remote.thumbnailRef : localCover);
+  }
+});
+
 test("recent additions sort both catalogs by their latest activity and keep the newest matching date", () => {
   const title = (syncId, date) => ({syncId, name:syncId, mediaType:"book", subtype:"manga", recentActivityAt:date});
   const local = title("local", "2026-12-04T12:00:00Z");

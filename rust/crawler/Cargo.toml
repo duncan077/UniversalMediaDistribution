@@ -1,6 +1,6 @@
 [package]
 name = "umd-crawler"
-version = "0.1.4"
+version = "0.1.5"
 edition.workspace = true
 rust-version.workspace = true
 description = "Cliente Tauri con WebViews visibles para extraer catálogo de UMD y exportar JSON para /admin"

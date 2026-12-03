@@ -967,17 +967,9 @@ impl Provider {
             ".manga-collapse,#sinopsis p,#manga-synopsis,.element-description,.entry-content",
         );
         let status = content(&doc, ".book-status,a[href*='status=']");
-        let raw_thumb = doc
-            .select("meta[property='og:image']")
-            .attr("content")
-            .or_else(|| {
-                let img = doc
-                    .select(".book-thumbnail img,.thumb img,article.lc-panel img,.cover img,.poster img")
-                    .first();
-                img.attr("data-src").or_else(|| img.attr("src"))
-            })
-            .map(|s| s.to_string());
-        let thumb = artwork_url(&self.base, raw_thumb.as_deref())
+        let og_image = doc.select("meta[property='og:image']").attr("content");
+        let thumb = artwork_url(&self.base, og_image.as_deref())
+            .or_else(|| image_artwork(&self.base, &doc, ".book-thumbnail img,.thumb img,article.lc-panel img,.cover img,.poster img"))
             .or_else(|| artwork_url(&self.base, e.preview["thumbnailRef"].as_str()));
         let genre_links = "a[href*='genre='],a[href*='genre/'],a[href*='genero/'],.mgen a,.genres a,a[href*='genders']";
         let title_panel = doc.select("article.lc-panel").first();
