@@ -13,6 +13,7 @@ pub use filters::genre as normalize_genre;
 mod profiles;
 mod reconcile;
 mod reconcile_catalog;
+mod recent_activity;
 mod store;
 mod thumbnails;
 pub mod torrent_sources;

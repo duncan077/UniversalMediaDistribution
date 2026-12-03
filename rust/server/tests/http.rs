@@ -35,6 +35,30 @@ async fn adult_filter_runs_before_search_and_recent_limits() {
 }
 
 #[tokio::test]
+async fn recent_returns_at_most_one_hundred_titles_with_the_latest_chapter_first() {
+    let catalog = CatalogStore::in_memory().unwrap();
+    let items: Vec<umd_core::CatalogItem> = (1..=105).map(|n| serde_json::from_value(json!({
+        "name":format!("Manga {n}"), "mediaType":"book", "subtype":"manga",
+        "units":[{"kind":"chapter","displayNumber":"1"}],
+    })).unwrap()).collect();
+    let mut refreshed = items[0].clone();
+    catalog.import(&umd_core::CatalogDocument::new(items), false).unwrap();
+    refreshed.metadata.get_mut("units").unwrap().as_array_mut().unwrap().push(json!({"kind":"chapter","displayNumber":"2"}));
+    catalog.import(&umd_core::CatalogDocument::new(vec![refreshed]), false).unwrap();
+    let response = app_with_catalog(catalog).oneshot(
+        Request::get("/api/v1/catalog/recent").body(Body::empty()).unwrap()
+    ).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    let document = umd_core::CatalogDocument::parse(&body).unwrap();
+    assert_eq!(document.items.len(), 100);
+    assert_eq!(document.items[0].name, "Manga 1");
+    assert_eq!(document.items[1].name, "Manga 105");
+    assert!(document.items[0].metadata["recentActivityAt"].is_string());
+    assert!(!document.items[0].metadata.contains_key("units"));
+}
+
+#[tokio::test]
 async fn filtered_summary_preserves_id_and_full_detail() {
     let app = app();
     let document = json!({"format":"universal-media-distribution.catalog","version":1,"items":[

@@ -36,6 +36,7 @@ export interface CatalogItem {
   releaseYear?: number | null;
   releaseDate?: string | null;
   publicationStatus?: string | null;
+  recentActivityAt?: string | null;
   genres?: string[];
   categories?: string[];
   alternativeNames?: { name?: string; language?: string | null; aliasType?: string | null }[];
@@ -870,7 +871,7 @@ function catalogCard(item: CatalogItem, title?: CatalogTitle) {
 function renderHomeShelves(visible: CatalogItem[]) {
   const host = element("home-shelves");
   const added = home() ? recentCatalog(recentRows.added, onlineReady && onlineRecent ? onlineItems : [], onlineMatches) : new Map<string, CatalogTitle>();
-  const addedItems = [...added.values()].map(({item}) => item).filter(item => !hiddenTitle(item));
+  const addedItems = [...added.values()].map(({item}) => item).filter(item => !hiddenTitle(item)).slice(0, 100);
   const canShowShelves = home() && (visible.length >= 6 || addedItems.length > 0);
   const showShelves = canShowShelves && shelfMode;
   host.hidden = !showShelves;
@@ -955,7 +956,7 @@ function renderHomeShelves(visible: CatalogItem[]) {
 
     const shelfHost = node("div", undefined, "shelf-host");
     const row = node("div", undefined, "shelf-row");
-    for (const item of bucket.items.slice(0, bucket.recent ? 24 : 20)) {
+    for (const item of bucket.recent ? bucket.items : bucket.items.slice(0, 20)) {
       row.append(catalogCard(item, bucket.recent ? added.get(item.syncId) : undefined));
     }
     const prev = node("button", "‹", "shelf-nav shelf-prev");

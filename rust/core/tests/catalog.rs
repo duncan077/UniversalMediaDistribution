@@ -737,3 +737,74 @@ fn recent_shelf_keeps_arrival_order_across_full_publications() {
         .collect();
     assert_eq!(names, ["Third", "Second", "First"]);
 }
+
+#[test]
+fn recent_shelf_promotes_new_chapters_and_episodes_in_existing_titles() {
+    let store = CatalogStore::in_memory().unwrap();
+    let mut manga = document("Manga").items.remove(0);
+    manga.media_type = "book".into();
+    manga.subtype = "manga".into();
+    manga.metadata.insert("units".into(), json!([{"kind":"chapter","displayNumber":"01"}]));
+    let mut series = document("Serie").items.remove(0);
+    series.media_type = "movie".into();
+    series.subtype = "series".into();
+    series.metadata.remove("units");
+    series.metadata.insert("seasons".into(), json!([{"number":1,"units":[{"kind":"episode","displayNumber":"1"}]}]));
+    let latest = document("Otra ficha").items.remove(0);
+    store.publish(&CatalogDocument::new(vec![manga.clone(), series.clone(), latest.clone()])).unwrap();
+
+    let names = || store.recently_added(false).unwrap().items.into_iter().map(|item| item.name).collect::<Vec<_>>();
+    manga.metadata.insert("units".into(), json!([{"kind":"chapter","displayNumber":"1.0","name":"Corregido"}]));
+    manga.metadata.insert("description".into(), json!("Ficha actualizada"));
+    store.import(&CatalogDocument::new(vec![manga.clone()]), false).unwrap();
+    assert_eq!(names(), ["Otra ficha", "Serie", "Manga"]);
+
+    manga.metadata.get_mut("units").unwrap().as_array_mut().unwrap().push(json!({"kind":"chapter","displayNumber":"2"}));
+    store.import(&CatalogDocument::new(vec![manga.clone()]), false).unwrap();
+    assert_eq!(names(), ["Manga", "Otra ficha", "Serie"]);
+
+    series.metadata.get_mut("seasons").unwrap().as_array_mut().unwrap().push(json!({"number":2,"units":[{"kind":"episode","displayNumber":"1"}]}));
+    let replacement = CatalogDocument::new(vec![series, manga, latest]);
+    store.publish(&replacement).unwrap();
+    assert_eq!(names(), ["Serie", "Manga", "Otra ficha"]);
+    store.publish(&replacement).unwrap();
+    assert_eq!(names(), ["Serie", "Manga", "Otra ficha"]);
+}
+
+#[test]
+fn recent_shelf_migrates_arrivals_without_reordering_existing_titles() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let store = CatalogStore::open(file.path()).unwrap();
+    store.import(&document("Primero"), false).unwrap();
+    store.import(&document("Segundo"), false).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(file.path()).unwrap();
+    db.execute_batch("DROP TABLE rust_catalog_recent_activity").unwrap();
+    drop(db);
+    let reopened = CatalogStore::open(file.path()).unwrap();
+    reopened.import(&document("Tercero"), false).unwrap();
+    let titles = reopened.recently_added(false).unwrap().items;
+    assert_eq!(titles.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Tercero", "Segundo", "Primero"]);
+    assert!(titles[0].metadata["recentActivityAt"].is_string());
+    assert!(titles[1].metadata["recentActivityAt"].is_null());
+    drop(reopened);
+    let rollback = rusqlite::Connection::open(file.path()).unwrap();
+    rollback.execute("INSERT INTO rust_catalog_arrivals SELECT id FROM rust_catalog WHERE id NOT IN (SELECT id FROM rust_catalog_arrivals)", []).unwrap();
+}
+
+#[test]
+fn recent_response_retains_titles_that_fit_within_its_byte_limit() {
+    let store = CatalogStore::in_memory().unwrap();
+    let mut document = document("Ficha breve");
+    let mut oversized = document.items[0].clone();
+    oversized.name = "Ficha extensa".into();
+    oversized.metadata.insert("description".into(), json!("x".repeat(2048)));
+    document.items.push(oversized);
+    store.import(&document, false).unwrap();
+
+    let body = store.encode_recent(1024, false).unwrap();
+    let recent = CatalogDocument::parse(&body).unwrap();
+    assert_eq!(recent.items.len(), 1);
+    assert_eq!(recent.items[0].name, "Ficha breve");
+    assert!(store.encode_current(None, 1024).is_err());
+}

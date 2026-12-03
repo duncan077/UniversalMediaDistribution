@@ -60,12 +60,18 @@ export function recentCatalog(
   const titles = unifyCatalog(local, online, localMatches);
   const byRemoteId = new Map([...titles.values()].flatMap(title =>
     title.remoteId ? [[title.remoteId, title] as const] : []));
-  const ordered = new Map<string, CatalogTitle>();
+  const ordered = new Map<string, {title: CatalogTitle; activity: number}>();
+  const add = (title: CatalogTitle | undefined, from: CatalogItem | undefined) => {
+    if (!title) return;
+    const id = title.item.syncId;
+    const previous = ordered.get(id)?.activity ?? 0;
+    const activity = Date.parse(from?.recentActivityAt ?? "") || 0;
+    ordered.set(id, {title, activity: Math.max(previous, activity)});
+  };
   for (let index = 0; index < Math.max(local.length, online.length); index++) {
-    const remote = byRemoteId.get(online[index]?.syncId);
-    const library = titles.get(local[index]?.syncId);
-    if (remote) ordered.set(remote.item.syncId, remote);
-    if (library) ordered.set(library.item.syncId, library);
+    add(byRemoteId.get(online[index]?.syncId), online[index]);
+    add(titles.get(local[index]?.syncId), local[index]);
   }
-  return ordered;
+  return new Map([...ordered].sort(([, a], [, b]) => b.activity - a.activity)
+    .map(([id, {title}]) => [id, title]));
 }

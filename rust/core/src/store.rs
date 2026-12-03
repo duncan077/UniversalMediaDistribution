@@ -175,7 +175,7 @@ impl CatalogStore {
                PRIMARY KEY(server,remote_id), UNIQUE(server,local_id));
              CREATE TABLE IF NOT EXISTS rust_catalog_changes(id TEXT PRIMARY KEY REFERENCES rust_catalog(id) ON DELETE CASCADE, changed_at TEXT NOT NULL);
              DROP TRIGGER IF EXISTS rust_catalog_arrival;
-             INSERT INTO rust_catalog_arrivals SELECT id FROM rust_catalog
+             INSERT INTO rust_catalog_arrivals(id) SELECT id FROM rust_catalog
                 WHERE id NOT IN (SELECT id FROM rust_catalog_arrivals) ORDER BY rowid;
              CREATE TABLE IF NOT EXISTS rust_catalog_summary(
                 id TEXT PRIMARY KEY REFERENCES rust_catalog(id) ON DELETE CASCADE,
@@ -185,6 +185,7 @@ impl CatalogStore {
                 SELECT id,{SUMMARY_SQL} FROM rust_catalog
                 WHERE id NOT IN (SELECT id FROM rust_catalog_summary);"
         ))?;
+        crate::recent_activity::initialize(&tx)?;
         let adult_column = tx
             .prepare(
                 "SELECT 1 FROM pragma_table_info('rust_catalog_summary') WHERE name='is_adult'",
@@ -263,7 +264,12 @@ impl CatalogStore {
         replace: bool,
         rows: impl IntoIterator<Item = Result<PreparedItem<'a>>>,
     ) -> Result<()> {
+        let stamp = now();
         if replace {
+            // Compare with the previous catalog while its chapters and episodes are still available.
+            for item in document.items.iter().filter(|item| !item.deleted) {
+                crate::recent_activity::record(transaction, &item.id()?.to_string(), item, &stamp)?;
+            }
             transaction.execute("DELETE FROM rust_catalog_summary", [])?;
             transaction.execute("DELETE FROM rust_catalog", [])?;
             transaction.execute("DELETE FROM rust_catalog_tombstones", [])?;
@@ -274,6 +280,7 @@ impl CatalogStore {
             let id = row.id.to_string();
             if item.deleted {
                 transaction.execute("DELETE FROM rust_catalog_arrivals WHERE id=?1", [&id])?;
+                transaction.execute("DELETE FROM rust_catalog_recent_activity WHERE id=?1", [&id])?;
                 transaction
                     .prepare_cached("DELETE FROM rust_catalog_summary WHERE id=?1")?
                     .execute([&id])?;
@@ -313,6 +320,9 @@ impl CatalogStore {
             } else {
                 (id, row.payload, row.summary)
             };
+            if !replace {
+                crate::recent_activity::record(transaction, &id, item, &stamp)?;
+            }
             transaction.execute("INSERT INTO rust_catalog_changes(id,changed_at) SELECT id,?3 FROM rust_catalog WHERE id=?1 AND payload!=?2 ON CONFLICT(id) DO UPDATE SET changed_at=excluded.changed_at", params![id,payload,now()])?;
             transaction
                 .prepare_cached(
@@ -327,18 +337,13 @@ impl CatalogStore {
                     ON CONFLICT(id) DO UPDATE SET summary=excluded.summary,is_adult=excluded.is_adult")?
                 .execute(params![id, summary, row.adult])?;
             transaction
-                .prepare_cached(
-                    "INSERT INTO rust_catalog_arrivals(id) VALUES(?1) ON CONFLICT(id) DO NOTHING",
-                )?
-                .execute([&id])?;
-            transaction
                 .prepare_cached("DELETE FROM rust_catalog_tombstones WHERE id=?1")?
                 .execute([&id])?;
         }
         if replace {
-            transaction.execute(
-                "DELETE FROM rust_catalog_arrivals WHERE id NOT IN (SELECT id FROM rust_catalog)",
-                [],
+            transaction.execute_batch(
+                "DELETE FROM rust_catalog_arrivals WHERE id NOT IN (SELECT id FROM rust_catalog);
+                 DELETE FROM rust_catalog_recent_activity WHERE id NOT IN (SELECT id FROM rust_catalog);"
             )?;
         }
         transaction.execute("UPDATE rust_state SET revision=revision+1,updated_at=?1,source_label=?2 WHERE singleton=1",
@@ -657,7 +662,7 @@ impl CatalogStore {
         } else {
             let mut statement = tx.prepare("SELECT payload FROM rust_catalog ORDER BY id")?;
             let rows = statement.query([])?;
-            Some(encode_document(rows, &updated_at, source.as_deref(), max, None)?)
+            Some(encode_document(rows, &updated_at, source.as_deref(), max, None, false)?)
         };
         Ok((format!("W/{validator}"), document))
     }
@@ -681,6 +686,7 @@ impl CatalogStore {
             Some("Universal Media Distribution"),
             max,
             thumbnails,
+            true,
         )
     }
 
@@ -1303,6 +1309,7 @@ fn encode_document(
     source: Option<&str>,
     max: usize,
     thumbnails: Option<&CatalogThumbnailUrls>,
+    allow_partial: bool,
 ) -> Result<Vec<u8>> {
     let mut body = Vec::with_capacity(max.min(64 << 10));
     document_prefix(&mut body, stamp, source)?;
@@ -1313,6 +1320,9 @@ fn encode_document(
     while let Some(row) = rows.next()? {
         let data = public_payload(raw_text(row, 0)?, thumbnails)?;
         if body.len() + data.len() + separator + 2 > max {
+            if allow_partial {
+                continue;
+            }
             return Err(Error::DocumentTooLarge(max));
         }
         if separator != 0 {
@@ -1445,8 +1455,17 @@ fn canonical_cursor(query: &CatalogQuery) -> Result<String> {
 
 const HIDE_ADULT_SQL: &str = " AND NOT s.is_adult";
 const RECENT_ADDITIONS_SQL: &str =
-    "SELECT s.summary FROM rust_catalog_arrivals a JOIN rust_catalog_summary s ON s.id=a.id
-     WHERE (NOT ?1 OR NOT s.is_adult) ORDER BY a.rowid DESC LIMIT 12";
+    "SELECT payload FROM (
+        SELECT json_set(s.summary,'$.recentActivityAt',r.activity_at) payload
+        FROM rust_catalog_recent_activity r JOIN rust_catalog_summary s ON s.id=r.id
+        WHERE (NOT ?1 OR NOT s.is_adult) ORDER BY r.activity_at DESC, r.rowid DESC LIMIT 100
+     ) UNION ALL SELECT payload FROM (
+        SELECT json_set(s.summary,'$.recentActivityAt',NULL) payload
+        FROM rust_catalog_arrivals a JOIN rust_catalog_summary s ON s.id=a.id
+        WHERE (NOT ?1 OR NOT s.is_adult)
+          AND NOT EXISTS(SELECT 1 FROM rust_catalog_recent_activity r WHERE r.id=a.id)
+        ORDER BY a.rowid DESC LIMIT 100
+     ) LIMIT 100";
 
 fn page_filter(
     profile: Uuid,

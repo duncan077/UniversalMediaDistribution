@@ -50,6 +50,16 @@ test("recent additions include local and online titles with one card per matched
   assert.deepEqual([...recentCatalog([local, saved], [], {}).keys()], ["local", "saved"]);
 });
 
+test("recent additions sort both catalogs by their latest activity and keep the newest matching date", () => {
+  const title = (syncId, date) => ({syncId, name:syncId, mediaType:"book", subtype:"manga", recentActivityAt:date});
+  const local = title("local", "2026-12-04T12:00:00Z");
+  const shared = title("saved", "2026-12-01T12:00:00Z");
+  const remote = [title("remote-copy", "2026-12-05T12:00:00Z"), title("remote", "2026-12-02T12:00:00Z")];
+  const recent = recentCatalog([local, shared, title("legacy", null)], remote, {"remote-copy":shared});
+  assert.deepEqual([...recent.keys()], ["saved", "local", "remote", "legacy"]);
+  assert.equal(recent.get("saved").remoteId, "remote-copy");
+});
+
 test("wheel momentum reaches the reader edge without turning the page", () => {
   const edge = readerEdge();
   let turns = 0;

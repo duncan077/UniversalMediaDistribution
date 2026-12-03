@@ -150,7 +150,7 @@ retira el enlace.
 `UMD_RUST_DESKTOP_DATA_DIRECTORY` permite elegir una biblioteca separada para
 desarrollo y pruebas.
 
-**Conectar servidor** guarda la dirección después de comprobarla con una consulta de un solo resultado. En Inicio, **Agregado recientemente** reúne los títulos de la biblioteca local y los del servidor cuando el catálogo en línea está activo. Las fichas que coinciden se muestran una sola vez en el estante. Con un servidor anterior, la app puede mostrar una selección del catálogo. La búsqueda y las categorías consultan resúmenes bajo demanda. **Ver más del servidor** solicita la página siguiente. Abrir una ficha permite consultarla y **Agregar a mi biblioteca** guarda ese título para usarlo sin conexión. Los favoritos y la exportación JSON usan la biblioteca local.
+**Conectar servidor** guarda la dirección después de comprobarla con una consulta de un solo resultado. En Inicio, **Agregado recientemente** reúne hasta 100 fichas de la biblioteca local y del servidor cuando el catálogo en línea está activo. Un título nuevo o un capítulo o episodio agregado vuelve a ubicar la ficha entre las novedades. Las fichas que coinciden se muestran una sola vez en el estante. Con un servidor anterior, la app puede mostrar una selección del catálogo. La búsqueda y las categorías consultan resúmenes bajo demanda. **Ver más del servidor** solicita la página siguiente. Abrir una ficha permite consultarla y **Agregar a mi biblioteca** guarda ese título para usarlo sin conexión. Los favoritos y la exportación JSON usan la biblioteca local.
 
 Para generar el ZIP de escritorio, ejecutá en el sistema de destino, desde la raíz del proyecto:
 
