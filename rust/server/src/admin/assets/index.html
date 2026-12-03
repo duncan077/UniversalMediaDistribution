@@ -46,6 +46,16 @@
         <p id="crawl-message" role="status" aria-live="polite"></p>
       </section>
       <section class="panel">
+        <h2>Envío directo del crawler WebView</h2>
+        <p class="muted">Generá una clave de envío y pegala en el extractor junto con la dirección de este servidor.</p>
+        <div class="actions">
+          <button id="crawler-key-create" type="button">Generar clave de envío</button>
+          <button id="crawler-key-revoke" type="button" class="secondary" hidden>Revocar clave</button>
+          <label id="crawler-key-result" hidden>Clave nueva <input id="crawler-key-value" type="text" readonly spellcheck="false" size="46" autocomplete="off"></label>
+        </div>
+        <p id="crawler-key-message" role="status" aria-live="polite"></p>
+      </section>
+      <section class="panel">
         <h2>Importar catálogo JSON</h2>
         <p class="muted">Importá un archivo JSON exportado por el cliente extractor WebView (o por UMD). Por defecto combina y fusiona los títulos con el catálogo actual sin borrar otros proveedores ni fuentes manuales.</p>
         <form id="import-form" class="actions">

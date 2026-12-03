@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {readdirSync, readFileSync} from "node:fs";
 import test from "node:test";
 import {catalogGroup, groupMedia} from "../src/catalog-types.ts";
-import {unifyCatalog} from "../src/catalog-union.ts";
+import {recentCatalog, unifyCatalog} from "../src/catalog-union.ts";
 import {adultFilterKey, hideAdult, isAdultTitle} from "../src/content-filter.ts";
 import {readerEdge} from "../src/reader-navigation.ts";
 import {automaticSubtitle, manualSubtitle, preferredSubtitleLanguage, trackLanguage} from "../src/subtitle-language.ts";
@@ -35,6 +35,20 @@ function memoryStorage(initial = {}) {
     snapshot() { return Object.fromEntries(map); },
   };
 }
+
+test("recent additions include local and online titles with one card per matched edition", () => {
+  const title = (syncId, name) => ({syncId, name, mediaType:"book", subtype:"manga"});
+  const local = title("local", "Local");
+  const saved = title("saved", "Compartido");
+  const shared = {...title("remote-copy", "Compartido"), thumbnailRef:"https://catalog.example/cover.jpg"};
+  const online = title("remote", "Del servidor");
+  const recent = recentCatalog([local, saved], [shared, online], {"remote-copy":saved});
+  assert.deepEqual([...recent.keys()], ["saved", "local", "remote"]);
+  assert.equal(recent.get("saved").remoteId, "remote-copy");
+  assert.equal(recent.get("saved").item.thumbnailRef, shared.thumbnailRef);
+  assert.equal(recent.get("remote").local, false);
+  assert.deepEqual([...recentCatalog([local, saved], [], {}).keys()], ["local", "saved"]);
+});
 
 test("wheel momentum reaches the reader edge without turning the page", () => {
   const edge = readerEdge();

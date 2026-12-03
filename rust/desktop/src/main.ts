@@ -23,7 +23,7 @@ import {setupProfiles} from "./profiles";
 import {setupUpdates} from "./updates";
 import {activePage, goBack, isPageActive, navigateTo, onPageLeave, setCatalogNavId} from "./router";
 import {groupMedia} from "./catalog-types";
-import {unifyCatalog, type CatalogTitle} from "./catalog-union";
+import {recentCatalog, unifyCatalog, type CatalogTitle} from "./catalog-union";
 import {subtitleLanguageKey, subtitleLanguages} from "./subtitle-language";
 
 export interface CatalogItem {
@@ -392,6 +392,19 @@ function load(append = false, transition = false, retryOnline = false) {
   return pending;
 }
 
+function refreshHomeRecent(request: number, revision?: number) {
+  if (!home() || revision !== undefined && revision === recentRevision) return;
+  void invoke<typeof recentRows>("home_recent", {hideAdult: hideAdult()}).then(rows => {
+    if (generation !== request) return;
+    recentRows = rows;
+    recentRevision = revision ?? -1;
+    if (catalogWaiting) return;
+    renderHomeShelves([...catalogTitles.values()].map(row => row.item));
+    if (!element("home-shelves").hidden) element("empty").hidden = true;
+    updateCatalogMore();
+  }).catch(() => {});
+}
+
 async function loadPage(append: boolean, transition: boolean, retryOnline: boolean) {
   const request = ++generation;
   if (transition) {
@@ -414,6 +427,7 @@ async function loadPage(append: boolean, transition: boolean, retryOnline: boole
       items = [];
       cursor = null;
       if (!append) {
+        refreshHomeRecent(request);
         const ids = await invokeProfile<string[]>("catalog_favorites", {hideAdult:hideAdult()}).catch(() => null);
         if (request !== generation) return;
         if (ids) favorites = new Set(ids);
@@ -430,15 +444,7 @@ async function loadPage(append: boolean, transition: boolean, retryOnline: boole
       favorites = new Set(page.favoriteIds);
       cursor = page.continuationToken;
       localTotal = page.total;
-      if (home() && recentRevision !== page.revision) {
-        void invoke<typeof recentRows>("home_recent", {hideAdult: hideAdult()}).then(rows => {
-          if (generation !== request || onlineReady) return;
-          recentRows = rows;
-          recentRevision = page.revision;
-          renderHomeShelves([...catalogTitles.values()].map(row => row.item));
-          updateCatalogMore();
-        }).catch(() => {});
-      }
+      refreshHomeRecent(request, page.revision);
     }
     syncFavoriteControls();
     syncFilterCount();
@@ -851,24 +857,27 @@ async function openFilteredHit(hit: ProviderFilterHit, site: string) {
   }
 }
 
-function openCatalogTitle(item: CatalogItem, unit?: ContentUnit) {
-  const title = catalogTitles.get(item.syncId);
+function openCatalogTitle(item: CatalogItem, unit?: ContentUnit, title = catalogTitles.get(item.syncId)) {
   if (title && !title.local) return openOnline(title.item);
-  return showDetails(title?.item ?? item, unit);
+  const remote = title?.remoteId && serverAddress ? {id:title.remoteId, server:serverAddress} : undefined;
+  return showDetails(title?.item ?? item, unit, false, remote);
 }
 
-function catalogCard(item: CatalogItem) {
-  return titleCard(item, () => void openCatalogTitle(item), catalogTitles.get(item.syncId)?.local ?? true);
+function catalogCard(item: CatalogItem, title?: CatalogTitle) {
+  return titleCard(item, () => void openCatalogTitle(item, undefined, title), (title ?? catalogTitles.get(item.syncId))?.local ?? true);
 }
 
 function renderHomeShelves(visible: CatalogItem[]) {
   const host = element("home-shelves");
-  const showShelves = home() && shelfMode && visible.length >= 6;
+  const added = home() ? recentCatalog(recentRows.added, onlineReady && onlineRecent ? onlineItems : [], onlineMatches) : new Map<string, CatalogTitle>();
+  const addedItems = [...added.values()].map(({item}) => item).filter(item => !hiddenTitle(item));
+  const canShowShelves = home() && (visible.length >= 6 || addedItems.length > 0);
+  const showShelves = canShowShelves && shelfMode;
   host.hidden = !showShelves;
   catalog.hidden = showShelves;
 
   const toggleBtn = element<HTMLButtonElement>("shelves-toggle");
-  toggleBtn.hidden = !home() || visible.length < 6;
+  toggleBtn.hidden = !canShowShelves;
   toggleBtn.textContent = shelfMode ? ui("Ver todo en cuadrícula") : ui("Ver por estantes");
 
   if (!showShelves) {
@@ -876,7 +885,7 @@ function renderHomeShelves(visible: CatalogItem[]) {
     return;
   }
 
-  const buckets: { id: Section; title: string; items: CatalogItem[]; extra?:boolean; genre?: string }[] = ([
+  const buckets: { id: Section; title: string; items: CatalogItem[]; extra?:boolean; genre?: string; recent?: boolean }[] = ([
     {
       id: "movies" as Section,
       title: ui("Cine y series"),
@@ -899,12 +908,9 @@ function renderHomeShelves(visible: CatalogItem[]) {
     },
   ]).filter(b => b.items.length > 0);
 
-  const added = onlineReady ? (onlineRecent ? visible : []) : recentRows.added;
-  const updated = onlineReady ? [] : recentRows.updated;
-  for (const [title, rows] of [[ui("Actualizado recientemente"),updated],[ui("Agregado recientemente"),added]] as const) {
-    const eligible = rows.map(i => catalogTitles.get(i.syncId)?.item ?? i).filter(i => !hiddenTitle(i));
-    if (eligible.length) buckets.unshift({id:"all", title, items:eligible, extra:true});
-  }
+  const updated = onlineReady ? [] : recentRows.updated.map(i => catalogTitles.get(i.syncId)?.item ?? i).filter(i => !hiddenTitle(i));
+  if (updated.length) buckets.unshift({id:"all", title:ui("Actualizado recientemente"), items:updated, extra:true});
+  if (addedItems.length) buckets.unshift({id:"all", title:ui("Agregado recientemente"), items:addedItems, extra:true, recent:true});
   const genres = new Map<string,CatalogItem[]>();
   for (const item of visible) for (const genre of new Set(item.genres ?? [])) {
     const rows = genres.get(genre) ?? []; rows.push(item); genres.set(genre, rows);
@@ -949,8 +955,8 @@ function renderHomeShelves(visible: CatalogItem[]) {
 
     const shelfHost = node("div", undefined, "shelf-host");
     const row = node("div", undefined, "shelf-row");
-    for (const item of bucket.items.slice(0, 20)) {
-      row.append(catalogCard(item));
+    for (const item of bucket.items.slice(0, bucket.recent ? 24 : 20)) {
+      row.append(catalogCard(item, bucket.recent ? added.get(item.syncId) : undefined));
     }
     const prev = node("button", "‹", "shelf-nav shelf-prev");
     prev.type = "button";
@@ -1014,7 +1020,7 @@ function render() {
   const count = onlineReady ? visible.length : localTotal;
   const counted = `${count} ${count === 1 ? ui("título") : ui("títulos")}`;
   element("result-count").textContent = onlineReady ? ui("Mostrando {0}", counted) : counted;
-  element("empty").hidden = firstRun || !!onlineTask || visible.length > 0;
+  element("empty").hidden = firstRun || !!onlineTask || visible.length > 0 || !element("home-shelves").hidden;
   const justFavorites = favoritesOnly && !hasFilters();
   element("empty-title").textContent = ui(justFavorites ? "Todavía no tenés favoritos" : favoritesOnly ? "No hay favoritos que coincidan" : "Sin títulos para mostrar");
   element("empty-description").textContent = ui(justFavorites ? "Marcá el corazón de un título para encontrarlo acá." : "Probá con otro título o cambiá los filtros.");

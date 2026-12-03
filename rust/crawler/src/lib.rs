@@ -1,6 +1,7 @@
 mod ad_block;
 mod engine;
 mod store;
+mod upload;
 mod webview;
 
 use engine::{CrawlEngine, LiveStatus};
@@ -24,6 +25,7 @@ struct Snapshot {
     auto_scrape_manual: bool,
     block_webview_ads: bool,
     parallel_webviews: usize,
+    upload: upload::UploadStatus,
     live: LiveStatus,
     providers: Vec<ProviderRow>,
     events: Vec<EventRow>,
@@ -45,6 +47,7 @@ async fn crawler_snapshot(app: AppHandle, engine: State<'_, CrawlEngine>) -> Com
     let webview_host = engine.webview.is_open(&app);
     let webview_url = engine.webview.current_url(&app).map(|u| u.to_string());
     let store = engine.store.clone();
+    let upload = engine.upload.clone();
     let active = live
         .active_providers
         .keys()
@@ -70,6 +73,7 @@ async fn crawler_snapshot(app: AppHandle, engine: State<'_, CrawlEngine>) -> Com
             auto_scrape_manual,
             block_webview_ads,
             parallel_webviews,
+            upload: upload.status(&store)?,
             live,
             providers,
             events,
@@ -77,6 +81,19 @@ async fn crawler_snapshot(app: AppHandle, engine: State<'_, CrawlEngine>) -> Com
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn crawler_set_upload(
+    engine: State<'_, CrawlEngine>,
+    webview: tauri::Webview,
+    server: Option<String>,
+    key: Option<String>,
+) -> CommandResult<()> {
+    if webview.label() != "main" {
+        return Err("Configurá el envío desde la ventana principal del extractor.".into());
+    }
+    engine.upload.configure(engine.store.clone(), server, key).await
 }
 
 #[tauri::command]
@@ -310,8 +327,9 @@ pub fn run() {
                         .join("crawler-data")
                 });
             let store = LocalStore::open(&dir)?;
-            let engine = CrawlEngine::new(store);
+            let engine = CrawlEngine::new(store)?;
             engine.start_webview_watcher(app.handle().clone());
+            engine.upload.start(engine.store.clone());
             app.manage(engine);
             Ok(())
         })
@@ -321,6 +339,7 @@ pub fn run() {
             crawler_set_auto_scrape_manual,
             crawler_set_block_webview_ads,
             crawler_set_parallel_webviews,
+            crawler_set_upload,
             crawler_scrape_current_page,
             crawler_open_webview,
             crawler_close_webview,

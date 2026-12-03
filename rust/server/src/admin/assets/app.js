@@ -17,6 +17,7 @@ const names = {
 let token = "", timer = null, refreshing = null, generation = 0, logGeneration = 0, before = null;
 let providerNames = new Map();
 let crawlerRunning = false, submittingCrawl = false, followedRun = null, importingCatalog = false;
+let crawlerKeyConfigured = false, changingCrawlerKey = false;
 const intervalEdits = new Map(), savingIntervals = new Set();
 function text(id, value) { byId(id).textContent = value; }
 function showError(message) { text("error", message); byId("error").hidden = !message; }
@@ -69,6 +70,7 @@ function crawlControls() {
   text("crawl-start", submittingCrawl ? "Iniciando…" : crawlerRunning ? "Scraper en curso" : "Ejecutar scraper");
 }
 function renderSnapshot(data) {
+  if (!changingCrawlerKey) showCrawlerKeyState(Boolean(data.crawlerKeyConfigured));
   const changed = crawlerRunning !== data.crawlerRunning;
   crawlerRunning = data.crawlerRunning;
   if (changed) poll();
@@ -120,6 +122,39 @@ function renderSnapshot(data) {
   byId("no-runs").hidden = data.runs.length > 0;
   text("updated", `Actualizado: ${date(data.generatedAt)}`);
 }
+function showCrawlerKeyState(configured) {
+  crawlerKeyConfigured = configured;
+  text("crawler-key-create", configured ? "Renovar clave de envío" : "Generar clave de envío");
+  byId("crawler-key-revoke").hidden = !configured;
+}
+
+async function changeCrawlerKey(revoke) {
+  if (changingCrawlerKey || !token) return;
+  if (crawlerKeyConfigured && !confirm(revoke ? "¿Revocar la clave de envío?" : "¿Renovar la clave? El crawler necesitará la nueva.")) return;
+  const session = generation;
+  changingCrawlerKey = true;
+  byId("crawler-key-create").disabled = true;
+  byId("crawler-key-revoke").disabled = true;
+  try {
+    const result = await api("/crawler-key", {method: revoke ? "DELETE" : "PUT"});
+    if (session !== generation) return;
+    showCrawlerKeyState(!revoke);
+    byId("crawler-key-value").value = result.key || "";
+    byId("crawler-key-result").hidden = revoke;
+    if (!revoke) byId("crawler-key-value").select();
+    text("crawler-key-message", revoke ? "Clave revocada." : "Copiá la clave antes de salir de Admin.");
+  } catch (error) {
+    if (session === generation) text("crawler-key-message", error.message);
+  } finally {
+    if (session === generation) {
+      changingCrawlerKey = false;
+      byId("crawler-key-create").disabled = false;
+      byId("crawler-key-revoke").disabled = false;
+    }
+  }
+}
+byId("crawler-key-create").onclick = () => void changeCrawlerKey(false);
+byId("crawler-key-revoke").onclick = () => void changeCrawlerKey(true);
 function renderProviderRows(data) {
   // Polling must not replace a focused number field or its pending save.
   if (document.activeElement?.dataset.intervalProvider || savingIntervals.size > 0) return;
@@ -237,11 +272,13 @@ byId("crawl-form").addEventListener("submit", async event => {
   event.preventDefault();
   if (submittingCrawl || crawlerRunning || !token) return;
   const session = generation;
-  const pages = byId("crawl-pages").valueAsNumber || 0;
+  const pages = byId("crawl-pages").valueAsNumber;
   submittingCrawl = true; crawlControls(); text("crawl-message", "Solicitando ejecución…");
   try {
     const providerId = byId("crawl-provider").value || null;
-    const result = await api("/crawl", { method: "POST", body: { providerId, pages, retryFailures: byId("crawl-retry").checked } });
+    const result = await api("/crawl", { method: "POST", body: {
+      providerId, ...(Number.isFinite(pages) ? {pages} : {}), retryFailures: byId("crawl-retry").checked
+    } });
     if (session !== generation) return;
     followedRun = result.runId;
     crawlerRunning = true; poll();
@@ -317,6 +354,9 @@ byId("logout").addEventListener("click", () => {
   token = ""; generation++; logGeneration++; clearInterval(timer); before = null;
   submittingCrawl = false; followedRun = null; importingCatalog = false; text("crawl-message", ""); text("import-message", "");
   intervalEdits.clear(); savingIntervals.clear(); text("interval-message", "");
+  changingCrawlerKey = false; showCrawlerKeyState(false);
+  byId("crawler-key-create").disabled = false; byId("crawler-key-revoke").disabled = false;
+  byId("crawler-key-result").hidden = true; byId("crawler-key-value").value = ""; text("crawler-key-message", "");
   byId("signin").hidden = false; byId("dashboard").hidden = true;
   byId("logs").replaceChildren(); byId("providers").replaceChildren(); byId("runs").replaceChildren();
   text("connection", "Sin conectar"); byId("connection").dataset.tone = "neutral"; showError(""); byId("token").focus();

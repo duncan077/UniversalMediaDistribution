@@ -51,3 +51,21 @@ export function unifyCatalog(
   }
   return titles;
 }
+
+export function recentCatalog(
+  local: readonly CatalogItem[],
+  online: readonly CatalogItem[],
+  localMatches: Readonly<Record<string, CatalogItem>>,
+): Map<string, CatalogTitle> {
+  const titles = unifyCatalog(local, online, localMatches);
+  const byRemoteId = new Map([...titles.values()].flatMap(title =>
+    title.remoteId ? [[title.remoteId, title] as const] : []));
+  const ordered = new Map<string, CatalogTitle>();
+  for (let index = 0; index < Math.max(local.length, online.length); index++) {
+    const remote = byRemoteId.get(online[index]?.syncId);
+    const library = titles.get(local[index]?.syncId);
+    if (remote) ordered.set(remote.item.syncId, remote);
+    if (library) ordered.set(library.item.syncId, library);
+  }
+  return ordered;
+}

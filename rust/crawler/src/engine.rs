@@ -1,5 +1,6 @@
 use crate::{
     store::{now, provider_base, provider_for_url, provider_name, LocalStore, Preview},
+    upload::Upload,
     webview::{normalize_url_key, WebViewRunner, NAVIGATION_CHANGED},
 };
 use rusqlite::params;
@@ -90,6 +91,7 @@ struct ProviderRun<'a> {
 #[derive(Clone)]
 pub struct CrawlEngine {
     pub store: LocalStore,
+    pub(crate) upload: Upload,
     pub webview: WebViewRunner,
     status: Arc<Mutex<LiveStatus>>,
     stop_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
@@ -97,14 +99,29 @@ pub struct CrawlEngine {
 }
 
 impl CrawlEngine {
-    pub fn new(store: LocalStore) -> Self {
-        Self {
+    pub fn new(store: LocalStore) -> crate::CommandResult<Self> {
+        Ok(Self {
             store,
+            upload: Upload::new()?,
             webview: WebViewRunner::new(),
             status: Arc::new(Mutex::new(LiveStatus::default())),
             stop_tx: Arc::new(Mutex::new(None)),
             manual_queue: Arc::new(Mutex::new(VecDeque::new())),
-        }
+        })
+    }
+
+    async fn save_extracted(&self, provider: &str, external: &str, item: CatalogItem) -> Option<bool> {
+        let store = self.store.clone();
+        let provider = provider.to_owned();
+        let external = external.to_owned();
+        let (changed, queued) = tokio::task::spawn_blocking(move || -> crate::CommandResult<_> {
+            let changed = store.catalog.merge_scraped(&provider, &external, item.clone())
+                .map_err(|error| error.to_string())?;
+            let queued = store.enqueue_upload(&provider, &external, &item)?;
+            Ok((changed, queued))
+        }).await.ok()?.ok()?;
+        if queued { self.upload.wake(); }
+        Some(changed)
     }
 
     pub fn live_status(&self) -> LiveStatus {
@@ -494,15 +511,7 @@ impl CrawlEngine {
                             &app, &self.webview, &item, &mut next_request, distance, &mut stop_rx,
                         )
                         .await;
-                        let catalog = self.store.catalog.clone();
-                        let provider_id = job.provider_id.clone();
-                        let external_id = entry.external_id.clone();
-                        let merged = tokio::task::spawn_blocking(move || {
-                            catalog.merge_scraped(&provider_id, &external_id, item)
-                        })
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok());
+                        let merged = self.save_extracted(&job.provider_id, &entry.external_id, item).await;
 
                         match merged {
                             Some(changed) => {
@@ -1070,15 +1079,7 @@ impl CrawlEngine {
                 Ok(item) => {
                     self.capture_thumbnail(app, run.webview, &item, &mut next_request, distance, stop_rx)
                         .await;
-                    let catalog = self.store.catalog.clone();
-                    let provider_id = id.to_owned();
-                    let external_id = entry.external_id.clone();
-                    let merged = tokio::task::spawn_blocking(move || {
-                        catalog.merge_scraped(&provider_id, &external_id, item)
-                    })
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok());
+                    let merged = self.save_extracted(id, &entry.external_id, item).await;
 
                     match merged {
                         Some(changed) => {

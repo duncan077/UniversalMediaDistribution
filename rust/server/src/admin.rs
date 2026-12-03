@@ -1,6 +1,7 @@
 mod crawl;
 mod source;
 mod torrent_feed;
+mod upload;
 use crate::{authorize_publication, ApiError, ApiResult, ServerState, ThumbnailCache};
 use axum::{
     extract::{Extension, Query, Request, State},
@@ -43,9 +44,11 @@ pub(crate) fn routes(state: &ServerState) -> Router<ServerState> {
         .route("/crawl", post(start))
         .route("/provider-interval", put(interval))
         .route("/import-catalog", post(import_catalog))
+        .route("/crawler-key", put(upload::rotate_key).delete(upload::revoke_key))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     Router::new()
         .nest("/api/v1/admin/diagnostics", api)
+        .merge(upload::routes())
         .route("/admin", get(index))
         .route("/admin/", get(index))
         .route("/admin/app.js", get(script))
@@ -115,7 +118,7 @@ fn snapshot(s: &ServerState) -> Result<Value, ErrBox> {
     let catalog = s.catalog.readers(1)?.get();
     let (titles, revision, updated) = catalog.crawl_summary()?;
     let counts = catalog.crawl_provider_counts(&a.0.directory.join("crawler.db"))?;
-    let (providers, runs, running) = {
+    let (providers, runs, running, crawler_key_configured) = {
         let lock = a.lock()?;
         if lock.is_some() {
             a.recover()?;
@@ -152,7 +155,8 @@ fn snapshot(s: &ServerState) -> Result<Value, ErrBox> {
         }
         let mut query=db.prepare("SELECT id,started,finished,status,updated,failures FROM runs ORDER BY started DESC,rowid DESC LIMIT 50")?;
         let runs=query.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"startedAt":date(r.get(1)?),"finishedAt":date(r.get(2)?),"status":r.get::<_,String>(3)?,"titlesUpdated":r.get::<_,i64>(4)?,"failures":r.get::<_,i64>(5)?})))?.collect::<Result<Vec<_>,_>>()?;
-        (providers, runs, running)
+        let configured: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM crawler_upload_key)", [], |r| r.get(0))?;
+        (providers, runs, running, configured)
     };
     let pid = sysinfo::get_current_pid()?;
     let mut sys = System::new();
@@ -172,7 +176,7 @@ fn snapshot(s: &ServerState) -> Result<Value, ErrBox> {
         .map(|m| m.len())
         .sum::<u64>();
     Ok(
-        json!({"generatedAt":date(Some(now())),"crawlerRunning":running,"catalog":{"titles":titles,"revision":revision,"updatedAt":updated},"providers":providers,"runs":runs,"runtime":{"startedAt":date(Some(a.0.started)),"requests":a.0.requests.load(Ordering::Relaxed),"failedRequests":a.0.failed.load(Ordering::Relaxed),"workingSetBytes":sys.process(pid).map(|p|p.memory()),"databaseBytes":db_bytes}}),
+        json!({"generatedAt":date(Some(now())),"crawlerRunning":running,"crawlerKeyConfigured":crawler_key_configured,"catalog":{"titles":titles,"revision":revision,"updatedAt":updated},"providers":providers,"runs":runs,"runtime":{"startedAt":date(Some(a.0.started)),"requests":a.0.requests.load(Ordering::Relaxed),"failedRequests":a.0.failed.load(Ordering::Relaxed),"workingSetBytes":sys.process(pid).map(|p|p.memory()),"databaseBytes":db_bytes}}),
     )
 }
 #[derive(Deserialize)]
@@ -258,96 +262,104 @@ async fn import_catalog(
             )
         })?;
     let replace = query.replace;
-    let state = s.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let mut document = umd_core::CatalogDocument::parse_with_limit(&body, limit)
+    let result = tokio::task::spawn_blocking(move || {
+        let document = umd_core::CatalogDocument::parse_with_limit(&body, limit)
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
         drop(body);
-        let images = match (cache, document.extra.remove(CATALOG_THUMBNAIL_IMAGES)) {
-            (Some(cache), Some(Value::Object(images))) if !images.is_empty() => {
-                let permitted = document.items.iter().filter(|item| !item.deleted)
-                    .filter_map(|item| item.metadata.get("thumbnailRef").and_then(Value::as_str))
-                    .filter_map(CatalogThumbnailUrls::source)
-                    .map(|url| CatalogThumbnailUrls::key(&url)).collect();
-                Some((cache, images, permitted))
-            }
-            _ => None,
-        };
-        let imported = document.items.len();
-        let updated = if replace {
-            let mut links = Vec::new();
-            for item in document.items.iter().filter(|item| !item.deleted) {
-                let id = item.id().map_err(internal)?;
-                links.extend(catalog_provider_links(item).map(|(provider, external)| (provider, external, id)));
-            }
-            state.catalog.publish_with_provider_bindings(&document, &links).map_err(internal)?;
-            imported
-        } else {
-            let mut changed = 0usize;
-            for item in document.items {
-                if item.deleted {
-                    continue;
-                }
-                let links: Vec<_> = catalog_provider_links(&item)
-                    .map(|(provider, external)| (provider.to_owned(), external.to_owned())).collect();
-                if let Some(((provider, external), additional)) = links.split_first() {
-                    if state
-                        .catalog
-                        .merge_scraped_with_bindings(provider, external, item, additional)
-                        .map_err(internal)?
-                    {
-                        changed += 1;
-                    }
-                } else {
-                    changed += state
-                        .catalog
-                        .import(&umd_core::CatalogDocument::new(vec![item]), false)
-                        .map_err(internal)?;
-                }
-            }
-            changed
-        };
-        let stored_thumbnails = images.map_or(0, |(cache, images, permitted)| {
-            match cache.seed_exported(images, &permitted) {
-                Ok(count) => count,
-                Err(error) => {
-                    tracing::warn!(%error, "Could not seed imported thumbnails");
-                    0
-                }
-            }
-        });
-        let (total_titles, revision, updated_at) =
-            state.catalog.crawl_summary().map_err(internal)?;
-        let mode = if replace { "replace" } else { "merge" };
-        let mut message = if replace {
-            format!(
-                "Catálogo reemplazado con {imported} títulos (revisión {revision}, total {total_titles})."
-            )
-        } else {
-            format!(
-                "Importados {imported} títulos ({updated} nuevos o actualizados; total {total_titles} en catálogo)."
-            )
-        };
-        if stored_thumbnails > 0 {
-            message.push_str(&format!(" Se guardaron {stored_thumbnails} miniaturas."));
-        }
-        let _ = state
-            .admin
-            .server_event("import", "info", "updated", &message, None);
-        Ok(json!({
-            "imported": imported,
-            "updated": updated,
-            "storedThumbnails": stored_thumbnails,
-            "totalTitles": total_titles,
-            "revision": revision,
-            "updatedAt": updated_at,
-            "mode": mode,
-            "message": message
-        }))
+        import_document(&s, cache, document, replace)
     })
     .await
     .map_err(internal)??;
     Ok(Json(result).into_response())
+}
+
+fn import_document(
+    state: &ServerState,
+    cache: Option<ThumbnailCache>,
+    mut document: umd_core::CatalogDocument,
+    replace: bool,
+) -> Result<Value, ApiError> {
+    let images = match (cache, document.extra.remove(CATALOG_THUMBNAIL_IMAGES)) {
+        (Some(cache), Some(Value::Object(images))) if !images.is_empty() => {
+            let permitted = document.items.iter().filter(|item| !item.deleted)
+                .filter_map(|item| item.metadata.get("thumbnailRef").and_then(Value::as_str))
+                .filter_map(CatalogThumbnailUrls::source)
+                .map(|url| CatalogThumbnailUrls::key(&url)).collect();
+            Some((cache, images, permitted))
+        }
+        _ => None,
+    };
+    let imported = document.items.len();
+    let updated = if replace {
+        let mut links = Vec::new();
+        for item in document.items.iter().filter(|item| !item.deleted) {
+            let id = item.id().map_err(internal)?;
+            links.extend(catalog_provider_links(item).map(|(provider, external)| (provider, external, id)));
+        }
+        state.catalog.publish_with_provider_bindings(&document, &links).map_err(internal)?;
+        imported
+    } else {
+        let mut changed = 0usize;
+        for item in document.items {
+            if item.deleted {
+                continue;
+            }
+            let links: Vec<_> = catalog_provider_links(&item)
+                .map(|(provider, external)| (provider.to_owned(), external.to_owned())).collect();
+            if let Some(((provider, external), additional)) = links.split_first() {
+                if state
+                    .catalog
+                    .merge_scraped_with_bindings(provider, external, item, additional)
+                    .map_err(internal)?
+                {
+                    changed += 1;
+                }
+            } else {
+                changed += state
+                    .catalog
+                    .import(&umd_core::CatalogDocument::new(vec![item]), false)
+                    .map_err(internal)?;
+            }
+        }
+        changed
+    };
+    let stored_thumbnails = images.map_or(0, |(cache, images, permitted)| {
+        match cache.seed_exported(images, &permitted) {
+            Ok(count) => count,
+            Err(error) => {
+                tracing::warn!(%error, "Could not seed imported thumbnails");
+                0
+            }
+        }
+    });
+    let (total_titles, revision, updated_at) =
+        state.catalog.crawl_summary().map_err(internal)?;
+    let mode = if replace { "replace" } else { "merge" };
+    let mut message = if replace {
+        format!(
+            "Catálogo reemplazado con {imported} títulos (revisión {revision}, total {total_titles})."
+        )
+    } else {
+        format!(
+            "Importados {imported} títulos ({updated} nuevos o actualizados; total {total_titles} en catálogo)."
+        )
+    };
+    if stored_thumbnails > 0 {
+        message.push_str(&format!(" Se guardaron {stored_thumbnails} miniaturas."));
+    }
+    let _ = state
+        .admin
+        .server_event("import", "info", "updated", &message, None);
+    Ok(json!({
+        "imported": imported,
+        "updated": updated,
+        "storedThumbnails": stored_thumbnails,
+        "totalTitles": total_titles,
+        "revision": revision,
+        "updatedAt": updated_at,
+        "mode": mode,
+        "message": message
+    }))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

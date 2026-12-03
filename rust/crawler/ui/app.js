@@ -76,6 +76,9 @@ let webviewOpen = false;
 let savingParallel = false;
 let savingProviders = new Set();
 let providerNames = new Map();
+let uploadServer;
+let savingUpload = false;
+let uploadFormError = "";
 
 function bytesText(n) {
   const units = ["B", "KiB", "MiB", "GiB"];
@@ -154,6 +157,7 @@ function render(snapshot) {
   byId("btn-stop").disabled = !isRunning;
   byId("btn-export").disabled = snapshot.catalogTitles === 0;
   byId("btn-clear").disabled = isRunning || snapshot.catalogTitles === 0;
+  renderUpload(snapshot.upload);
 
   if (snapshot.live.message) {
     const suffix = snapshot.live.currentItem ? ` (${snapshot.live.currentItem})` : "";
@@ -164,6 +168,44 @@ function render(snapshot) {
   renderEvents(snapshot.events);
   schedulePoll();
 }
+
+function renderUpload(upload) {
+  const server = byId("upload-server");
+  if (uploadServer !== upload.server && document.activeElement !== server) server.value = upload.server || "";
+  uploadServer = upload.server;
+  byId("upload-connect").textContent = upload.server ? "Actualizar conexión" : "Conectar";
+  byId("upload-disconnect").hidden = !upload.server;
+  const status = upload.server
+    ? `Envío a ${upload.server} · ${fmt.format(upload.pending)} pendientes`
+    : "Envío directo desactivado.";
+  const output = byId("upload-status");
+  if (output.textContent !== status) output.textContent = status;
+  const error = byId("upload-error");
+  const message = uploadFormError || upload.error || "";
+  if (error.textContent !== message) error.textContent = message;
+  error.hidden = !message;
+}
+
+async function configureUpload(disconnect) {
+  if (savingUpload) return;
+  savingUpload = true;
+  uploadFormError = "";
+  for (const id of ["upload-connect", "upload-disconnect", "upload-server", "upload-key"]) byId(id).disabled = true;
+  try {
+    await invoke("crawler_set_upload", disconnect
+      ? {server: null, key: null}
+      : {server: byId("upload-server").value, key: byId("upload-key").value});
+    byId("upload-key").value = "";
+  } catch (error) {
+    uploadFormError = String(error);
+  } finally {
+    for (const id of ["upload-connect", "upload-disconnect", "upload-server", "upload-key"]) byId(id).disabled = false;
+    savingUpload = false;
+    await refresh();
+  }
+}
+byId("upload-form").addEventListener("submit", event => { event.preventDefault(); void configureUpload(false); });
+byId("upload-disconnect").addEventListener("click", () => void configureUpload(true));
 
 function renderProviders(providers, activeProviders) {
   const activeEl = document.activeElement;

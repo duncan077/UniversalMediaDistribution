@@ -13,7 +13,7 @@ p { line-height: 1.5; }
 .login { max-width: 520px; margin: 30px auto; }
 .login form { display: grid; gap: 12px; margin-top: 24px; }
 input, select, button { font: inherit; color: inherit; }
-input[type=password], input[type=number], input[type=file], select { background: #111923; border: 1px solid #495973; border-radius: 8px; padding: 10px 12px; max-width: 100%; }
+input[type=password], input[type=number], input[type=file], #crawler-key-value, select { background: #111923; border: 1px solid #495973; border-radius: 8px; padding: 10px 12px; max-width: 100%; }
 .interval-controls { display: flex; align-items: center; gap: 8px; }
 .interval-controls input { width: 5rem; }
 button { background: #235f58; border: 1px solid #418c81; border-radius: 9px; padding: 10px 16px; cursor: pointer; }

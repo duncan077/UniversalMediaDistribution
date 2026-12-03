@@ -31,6 +31,9 @@ pub use thumbnails::{
 };
 pub use user_state::*;
 
+/// Upper bound for a crawler upload containing one title and its cover.
+pub const MAX_CRAWLER_UPLOAD_BYTES: usize = 8 << 20;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("El documento supera el límite de {0} bytes.")]

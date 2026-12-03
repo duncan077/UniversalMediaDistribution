@@ -57,6 +57,23 @@
     <section class="panel">
       <div class="section-head">
         <div>
+          <h2>Envío directo al servidor</h2>
+          <p class="muted">Los títulos nuevos y actualizados se envían a medida que se extraen. Generá la clave de envío en Admin.</p>
+        </div>
+      </div>
+      <form id="upload-form" class="toolbar-controls upload-controls">
+        <label>Servidor <input id="upload-server" placeholder="https://servidor" required autocomplete="off" spellcheck="false"></label>
+        <label>Clave de envío <input id="upload-key" type="password" required autocomplete="off"></label>
+        <button id="upload-connect" type="submit">Conectar</button>
+        <button id="upload-disconnect" type="button" class="secondary" hidden>Desconectar</button>
+      </form>
+      <p id="upload-status" class="muted" role="status" aria-live="polite"></p>
+      <p id="upload-error" role="alert" hidden></p>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <div>
           <h2>Proveedores</h2>
           <p class="muted">En paralelo, cada proveedor usa su propio WebView y conserva su intervalo de peticiones.</p>
         </div>

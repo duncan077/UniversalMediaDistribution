@@ -177,7 +177,16 @@ impl LocalStore {
              CREATE TABLE IF NOT EXISTS settings(
                key TEXT PRIMARY KEY,
                value TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS upload_target(
+               slot INTEGER PRIMARY KEY CHECK(slot=1), endpoint TEXT NOT NULL, token TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS upload_queue(
+               id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL,
+               provider TEXT NOT NULL, external TEXT NOT NULL, item TEXT NOT NULL,
+               retry_at INTEGER NOT NULL DEFAULT 0, UNIQUE(endpoint, provider, external)
+             );
+             CREATE INDEX IF NOT EXISTS upload_due ON upload_queue(endpoint, retry_at, id);",
         )
         .map_err(|e| e.to_string())?;
 
@@ -224,8 +233,17 @@ impl LocalStore {
 
     pub(crate) fn encode_export(
         &self,
+        document: CatalogDocument,
+        pretty: bool,
+    ) -> Result<(Vec<u8>, usize), String> {
+        self.encode_document(document, pretty, MAX_DOCUMENT_BYTES)
+    }
+
+    pub(crate) fn encode_document(
+        &self,
         mut document: CatalogDocument,
         pretty: bool,
+        limit: usize,
     ) -> Result<(Vec<u8>, usize), String> {
         let encode = |doc: &CatalogDocument| {
             if pretty {
@@ -235,7 +253,7 @@ impl LocalStore {
             }
         };
         let base = encode(&document).map_err(|e| e.to_string())?;
-        let mut budget = MAX_DOCUMENT_BYTES.saturating_sub(base.len()).saturating_sub(128);
+        let mut budget = limit.saturating_sub(base.len()).saturating_sub(128);
         let mut images = Map::new();
         if budget > 80 {
             let db = self.db()?;

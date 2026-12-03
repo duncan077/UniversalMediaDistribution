@@ -150,7 +150,7 @@ retira el enlace.
 `UMD_RUST_DESKTOP_DATA_DIRECTORY` permite elegir una biblioteca separada para
 desarrollo y pruebas.
 
-**Conectar servidor** guarda la dirección después de comprobarla con una consulta de un solo resultado. Inicio muestra hasta doce incorporaciones recientes. Con un servidor anterior muestra una selección del catálogo. La búsqueda y las categorías consultan resúmenes bajo demanda. **Ver más del servidor** solicita la página siguiente. Abrir una ficha permite consultarla y **Agregar a mi biblioteca** guarda ese título para usarlo sin conexión. Los favoritos y la exportación JSON usan la biblioteca local.
+**Conectar servidor** guarda la dirección después de comprobarla con una consulta de un solo resultado. En Inicio, **Agregado recientemente** reúne los títulos de la biblioteca local y los del servidor cuando el catálogo en línea está activo. Las fichas que coinciden se muestran una sola vez en el estante. Con un servidor anterior, la app puede mostrar una selección del catálogo. La búsqueda y las categorías consultan resúmenes bajo demanda. **Ver más del servidor** solicita la página siguiente. Abrir una ficha permite consultarla y **Agregar a mi biblioteca** guarda ese título para usarlo sin conexión. Los favoritos y la exportación JSON usan la biblioteca local.
 
 Para generar el ZIP de escritorio, ejecutá en el sistema de destino, desde la raíz del proyecto:
 
@@ -303,6 +303,8 @@ UMD_RUST_SERVER_DATA_DIRECTORY=/ruta/datos-rust ./umd-server --backup /ruta/copi
 ### Administrar y rastrear el catálogo
 
 Abrí `/admin` en el servidor Rust e ingresá la clave de `UMD_SERVER_ADMIN_TOKEN`. El panel muestra títulos, revisiones, memoria, errores, historial y actividad por proveedor. Desde ahí podés iniciar el rastreo completo o de un solo proveedor, reintentar fallos y guardar el intervalo entre consultas (1 a 60 segundos por proveedor).
+
+En **Envío directo del crawler WebView**, generá una clave de envío. En el extractor, ingresá la dirección HTTPS del servidor y esa clave en **Envío directo al servidor**. A partir de la conexión, el extractor envía cada ficha y su miniatura disponible a medida que termina de extraerlas. Los pendientes se conservan al cerrar el extractor o perder la conexión, y se reintentan para el servidor configurado. Podés renovar o revocar la clave desde Admin. La clave de envío solo permite incorporar o actualizar títulos vinculados a proveedores.
 
 El servidor guarda la cola, los intervalos y los puntos de reanudación en `crawler.db`, dentro de `UMD_RUST_SERVER_DATA_DIRECTORY`. Tanto el panel como el comando usan ese directorio. Los rastreos se pueden programar con la siguiente orden en el entorno del servicio:
 

@@ -52,6 +52,7 @@ impl Admin {
    CREATE INDEX IF NOT EXISTS title_due ON titles(provider,due,external);
    CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY,started INTEGER NOT NULL,finished INTEGER,status TEXT NOT NULL,updated INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL,level TEXT NOT NULL,provider TEXT,run TEXT,stage TEXT NOT NULL,status TEXT NOT NULL,message TEXT NOT NULL,http_status INTEGER);
+   CREATE TABLE IF NOT EXISTS crawler_upload_key(slot INTEGER PRIMARY KEY CHECK(slot=1), digest BLOB NOT NULL);
    CREATE INDEX IF NOT EXISTS crawler_event_time ON events(time);
    CREATE TRIGGER IF NOT EXISTS prune_events AFTER INSERT ON events BEGIN DELETE FROM events WHERE id<=NEW.id-10000; END;
    CREATE TEMP TABLE pending_crawl(provider TEXT NOT NULL,external TEXT NOT NULL,due INTEGER NOT NULL,PRIMARY KEY(provider,external));

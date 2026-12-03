@@ -587,3 +587,42 @@ async fn imported_webview_catalog_serves_embedded_thumbnails_from_disk() {
     assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
     assert!(to_bytes(response.into_body(), 8192).await.unwrap().starts_with(&[0xff, 0xd8, 0xff]));
 }
+
+#[tokio::test]
+async fn crawler_upload_uses_a_revocable_key_and_only_merges_provider_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = setup(&dir, "127.0.0.1:12345".parse().unwrap(), EXTERNAL);
+    let local = serde_json::from_value(json!({"name":"Ficha manual","mediaType":"movie","subtype":"movie"})).unwrap();
+    state.catalog.import(&CatalogDocument::new(vec![local]), false).unwrap();
+    let app = crate::router(state.clone());
+    assert_eq!(request(&app, "/crawler-key", false, "PUT", Value::Null).await.0, 401);
+    let (status, body) = request(&app, "/crawler-key", true, "PUT", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let key = body["key"].as_str().unwrap().to_owned();
+    let addr = fixture(app.clone()).await;
+    let api = format!("http://{addr}/api/v1");
+    let upload = format!("{api}/crawler/catalog");
+    let client = reqwest::Client::new();
+    assert_eq!(client.get(&upload).bearer_auth(TOKEN).send().await.unwrap().status(), 401);
+    assert_eq!(client.get(&upload).bearer_auth(&key).send().await.unwrap().json::<Value>().await.unwrap()["crawlerUpload"], true);
+    assert_eq!(client.get(format!("{api}/admin/diagnostics")).bearer_auth(&key).send().await.unwrap().status(), 401);
+
+    let mut document = json!({"format":umd_core::CATALOG_FORMAT,"version":1,"items":[
+        {"mediaType":"book","subtype":"manga","name":"Manga del crawler","onlineProviders":{"zonatmo":"manga/41/demo"}}
+    ]});
+    for _ in 0..2 {
+        let response = client.post(format!("{upload}?replace=true")).bearer_auth(&key).json(&document).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let reply: Value = response.json().await.unwrap();
+        assert_eq!(reply["mode"], "merge");
+        assert_eq!(reply["imported"], 1);
+        assert_eq!(reply["totalTitles"], 2);
+    }
+    let recent: Value = client.get(format!("{api}/catalog/recent")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(recent["items"][0]["name"], "Manga del crawler");
+    document["items"][0]["deleted"] = json!(true);
+    assert_eq!(client.post(&upload).bearer_auth(&key).json(&document).send().await.unwrap().status(), 400);
+    assert_eq!(request(&app, "/crawler-key", true, "DELETE", Value::Null).await.0, 200);
+    assert_eq!(client.get(upload).bearer_auth(key).send().await.unwrap().status(), 401);
+    assert_eq!(state.catalog.crawl_summary().unwrap().0, 2);
+}
