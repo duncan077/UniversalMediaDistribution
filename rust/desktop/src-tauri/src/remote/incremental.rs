@@ -99,7 +99,7 @@ pub(super) async fn fetch_latest(session: &mut Session) -> CommandResult<Value> 
 
 pub(super) enum Write {
     Saved(i64),
-    Full,
+    Full { status: StatusCode, error: String },
 }
 pub(super) async fn send_patch(
     session: &Session,
@@ -119,23 +119,29 @@ pub(super) async fn send_patch(
     .send()
     .await
     .map_err(|e| e.to_string())?;
-    match response.status() {
-        StatusCode::CONFLICT
-        | StatusCode::BAD_REQUEST
-        | StatusCode::PAYLOAD_TOO_LARGE
-        | StatusCode::UNPROCESSABLE_ENTITY
-        | StatusCode::NOT_FOUND
-        | StatusCode::METHOD_NOT_ALLOWED
-        | StatusCode::NOT_IMPLEMENTED => Ok(Write::Full),
-        _ => {
-            let receipt = json_response(response).await?;
-            let revision = receipt["revision"]
-                .as_i64()
-                .filter(|r| *r > expected)
-                .ok_or("El servidor devolvió una revisión inválida.")?;
-            Ok(Write::Saved(revision))
+    let status = response.status();
+    let receipt = match json_response(response).await {
+        Err(error)
+            if matches!(
+                status,
+                StatusCode::CONFLICT
+                    | StatusCode::BAD_REQUEST
+                    | StatusCode::PAYLOAD_TOO_LARGE
+                    | StatusCode::UNPROCESSABLE_ENTITY
+                    | StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED
+            ) =>
+        {
+            return Ok(Write::Full { status, error })
         }
-    }
+        other => other?,
+    };
+    let revision = receipt["revision"]
+        .as_i64()
+        .filter(|r| *r > expected)
+        .ok_or("El servidor devolvió una revisión inválida.")?;
+    Ok(Write::Saved(revision))
 }
 
 #[cfg(test)]
@@ -143,6 +149,7 @@ mod tests {
     use super::*;
     use axum::{
         extract::{Query, State},
+        response::IntoResponse,
         routing::{get, patch},
         Json, Router,
     };
@@ -153,7 +160,7 @@ mod tests {
     use umd_core::{CatalogStore, ListEdit};
 
     #[tokio::test]
-    async fn rereads_a_concurrent_devices_edit_before_acknowledging_a_patch() {
+    async fn retries_a_concurrent_edit_and_rereads_before_acknowledging_a_patch() {
         let local = CatalogStore::in_memory().unwrap();
         let mut baseline = local.backup().unwrap();
         let unrelated = uuid::Uuid::new_v4();
@@ -175,19 +182,21 @@ mod tests {
         type Remote = Arc<Mutex<(i64, Value, usize)>>;
         let state: Remote = Arc::new(Mutex::new((1, baseline.clone(), 0)));
         let initial = baseline.clone();
+        let concurrent = competing.clone();
         let service = Router::new()
             .route(
                 "/api/v1/sync/changes",
                 get(
                     move |State(s): State<Remote>, Query(q): Query<HashMap<String, i64>>| {
                         let initial = initial.clone();
+                        let concurrent = concurrent.clone();
                         async move {
                             let remote = s.lock().unwrap();
                             let since = q["since"];
-                            let base = if since == remote.0 {
-                                &remote.1
-                            } else {
-                                &initial
+                            let base = match since {
+                                since if since == remote.0 => &remote.1,
+                                2 => &concurrent,
+                                _ => &initial,
                             };
                             Json(
                                 json!({"fromRevision":since,"toRevision":remote.0,"full":false,
@@ -203,15 +212,24 @@ mod tests {
                     let competing = competing.clone();
                     async move {
                         let mut remote = s.lock().unwrap();
-                        assert_eq!(body["expectedRevision"], 1);
                         assert_eq!(body["patch"]["lists"].as_array().unwrap().len(), 1);
                         assert_eq!(body["patch"]["catalog"]["items"], json!([]));
+                        assert_eq!(body["expectedRevision"], remote.0);
+                        remote.2 += 1;
+                        if remote.0 == 1 {
+                            remote.0 = 2;
+                            remote.1 = competing;
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(json!({"code":"revision_conflict","currentRevision":2})),
+                            )
+                                .into_response();
+                        }
                         remote.1 = umd_core::merge_backup_patch(&competing, &body["patch"])
                             .unwrap()
                             .unwrap();
                         remote.0 = 3;
-                        remote.2 += 1;
-                        Json(json!({"revision":3}))
+                        Json(json!({"revision":3})).into_response()
                     }
                 }),
             )
@@ -261,7 +279,7 @@ mod tests {
         super::super::synchronize(&mut session, &local, false)
             .await
             .unwrap();
-        assert_eq!(state.lock().unwrap().2, 1);
+        assert_eq!(state.lock().unwrap().2, 2);
         server.abort();
     }
 }

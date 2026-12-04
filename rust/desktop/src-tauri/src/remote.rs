@@ -675,13 +675,16 @@ async fn synchronize(
                     session.last_sync = remaining.is_none().then_some((revision, marker));
                     return Ok(json!({"changed":changed||received,"backup":info}));
                 }
-                incremental::Write::Full if preserve_server_titles => {
-                    return Err(
-                        "El servidor rechazó la actualización incremental del respaldo personal."
-                            .into(),
-                    );
-                }
-                incremental::Write::Full => {
+                incremental::Write::Full { status, error } => {
+                    if status == reqwest::StatusCode::CONFLICT {
+                        let latest = incremental::fetch_latest(session).await?;
+                        if latest["revision"].as_i64() != Some(expected) {
+                            continue;
+                        }
+                    }
+                    if preserve_server_titles {
+                        return Err(error);
+                    }
                     needs_full_upload = true;
                     session.delta_base = None;
                     session.last_sync = None;

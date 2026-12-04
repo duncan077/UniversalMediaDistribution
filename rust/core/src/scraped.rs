@@ -1,4 +1,5 @@
 use crate::{CatalogDocument, CatalogItem, CatalogStore, Error, Result};
+use crate::thumbnails::placeholder_artwork_field;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{Map, Value};
 use std::{
@@ -116,11 +117,6 @@ fn project(obj: &Map<String, Value>, kind: &str) -> Map<String, Value> {
     out
 }
 
-fn placeholder_artwork_field(key: &str, value: &Value) -> bool {
-    matches!(key, "thumbnailRef" | "backdropRef")
-        && value.as_str().and_then(|source| url::Url::parse(source.trim()).ok())
-            .is_some_and(|url| crate::is_provider_artwork_placeholder(&url))
-}
 pub fn catalog_metadata_only(mut item: CatalogItem) -> CatalogItem {
     let object = item.metadata.into_iter().collect();
     let mut metadata = project(&object, "item");
@@ -316,6 +312,9 @@ impl CatalogStore {
                     .is_some_and(|u| crate::public_url::web_url(&u))
             {
                 return Err(Error::Invalid("Referencia de portada inválida.".into()));
+            }
+            if placeholder_artwork_field(&k, &v) {
+                continue;
             }
             overlay(&k, item.metadata.entry(k.clone()).or_insert(Value::Null), v);
         }
@@ -558,7 +557,11 @@ impl CatalogStore {
         let server_art: Vec<(String, Value)> = ["thumbnailRef", "backdropRef"]
             .into_iter()
             .filter_map(|key| {
-                let raw = incoming.metadata.get(key)?.as_str()?.trim();
+                let artwork = incoming.metadata.get(key)?;
+                if placeholder_artwork_field(key, artwork) {
+                    return None;
+                }
+                let raw = artwork.as_str()?.trim();
                 if raw.is_empty() || raw.len() > 2048 || raw.chars().any(char::is_control) {
                     return None;
                 }
@@ -567,7 +570,6 @@ impl CatalogStore {
                         && url.username().is_empty()
                         && url.password().is_none()
                         && url.host_str().is_some()
-                        && !crate::is_provider_artwork_placeholder(&url)
                 } else {
                     !raw.starts_with("//")
                         && !raw.contains('\\')

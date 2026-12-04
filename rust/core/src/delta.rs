@@ -163,8 +163,10 @@ impl BackupRevisionIndex {
         let Some((merged, baseline, old_titles)) = merge_owned_patch(base, patch, max)? else {
             return Ok(None);
         };
-        // Catalog patches only append titles. Existing rows keep their identity and order.
-        let old = records_with_items(&baseline, rows(&merged, "items").take(old_titles));
+        // The append path keeps existing rows in order. A catalog merge can
+        // replace identities, so clients with an older baseline need a snapshot.
+        let old = old_titles
+            .and_then(|count| records_with_items(&baseline, rows(&merged, "items").take(count)));
         self.advance_records(old, &merged, revision);
         Ok(Some(merged))
     }
@@ -418,7 +420,7 @@ pub fn apply_received_changes(base: &Value, delta: &Value) -> Result<Option<Valu
 }
 
 /// Apply versioned personal rows with the same conflict rules as desktop sync.
-/// Conflicting catalog descriptions need the full catalog reconciliation path.
+/// Merge a patch, reconciling catalog identities when an added title collides.
 pub fn merge_backup_patch(base: &Value, patch: &Value) -> Result<Option<Value>> {
     merge_backup_patch_with_limit(base, patch, crate::MAX_DOCUMENT_BYTES)
 }
@@ -435,56 +437,70 @@ fn merge_owned_patch(
     mut merged: Value,
     patch: &Value,
     max: usize,
-) -> Result<Option<(Value, Value, usize)>> {
-    let mut catalog = crate::validate_backup_with_limit(&merged, max)?;
+) -> Result<Option<(Value, Value, Option<usize>)>> {
+    // Older account backups can contain state under both sides of a redirect.
+    // Merge those rows before requiring canonical identities in the output.
+    let mut catalog = crate::validate_account_backup(&merged, max)?;
     let incoming = crate::validate_backup_with_limit(patch, max)?;
     if merged["version"] != 4 || patch["version"] != 4 {
         return Ok(None);
     }
     let baseline = crate::reconcile::without_items(&merged);
-    let old_titles = catalog.items.len();
     let known = catalog
         .items
         .iter()
         .enumerate()
         .map(|(i, item)| Ok((item.id()?, i)))
         .collect::<Result<BTreeMap<_, _>>>()?;
+    let existing_redirects = crate::user_state::redirect_map(&baseline);
+    let incoming_redirects = crate::user_state::redirect_map(patch);
+    // Legacy snapshots can retain a title at the old ID. Keep that row when
+    // its redirect is unchanged. A new redirect still needs a catalog merge.
+    if incoming_redirects.iter().any(|(source, target)| {
+        known.contains_key(source) && existing_redirects.get(source) != Some(target)
+    }) {
+        return Ok(None);
+    }
     let mut names: HashSet<_> = catalog.items.iter().map(|i| i.key()).collect();
-    let titles = merged["catalog"]["items"]
-        .as_array_mut()
-        .ok_or_else(|| Error::Invalid("Catálogo de respaldo inválido.".into()))?;
-    for (i, item) in incoming.items.into_iter().enumerate() {
-        if let Some(index) = known.get(&item.id()?) {
-            if titles[*index] != patch["catalog"]["items"][i] {
+    let mut added = Vec::with_capacity(incoming.items.len());
+    let mut names_collide = false;
+    for (i, item) in incoming.items.iter().enumerate() {
+        let id = item.id()?;
+        let old_index = known.get(&id);
+        if let Some(index) = old_index {
+            if merged["catalog"]["items"][*index] != patch["catalog"]["items"][i] {
                 return Ok(None);
             }
         } else {
-            if !names.insert(item.key()) {
+            if existing_redirects.contains_key(&id) || incoming_redirects.contains_key(&id) {
                 return Ok(None);
             }
-            titles.push(patch["catalog"]["items"][i].clone());
-            catalog.items.push(item);
+            names_collide |= !names.insert(item.key());
         }
+        added.push(old_index.is_none());
     }
-    let mut redirect_sources = HashSet::new();
-    for doc in [&baseline, patch] {
-        for row in rows(doc, "catalogRedirects") {
-            if let Some(id) = row["fromId"]
-                .as_str()
-                .and_then(|s| uuid::Uuid::parse_str(s).ok())
-            {
-                redirect_sources.insert(id);
+    let (old_titles, incoming) = if names_collide {
+        (None, Some(incoming))
+    } else {
+        let count = catalog.items.len();
+        let titles = merged["catalog"]["items"]
+            .as_array_mut()
+            .ok_or_else(|| Error::Invalid("Catálogo de respaldo inválido.".into()))?;
+        for (i, (item, added)) in incoming.items.into_iter().zip(added).enumerate() {
+            if added {
+                titles.push(patch["catalog"]["items"][i].clone());
+                catalog.items.push(item);
             }
         }
-    }
-    if catalog
-        .items
-        .iter()
-        .any(|item| item.id().is_ok_and(|id| redirect_sources.contains(&id)))
-    {
-        return Ok(None);
-    }
-    crate::reconcile::merge_patch_state(&baseline, patch, &catalog, &mut merged)?;
+        (Some(count), None)
+    };
+    crate::reconcile::merge_patch_state(
+        &baseline,
+        patch,
+        &mut catalog,
+        incoming.as_ref(),
+        &mut merged,
+    )?;
     for field in ["exportedAt", "deviceId", "deviceName"] {
         merged[field] = patch[field].clone();
     }
@@ -498,6 +514,61 @@ mod tests {
     use super::*;
     use crate::{CatalogDocument, CatalogStore, ListEdit};
     use uuid::Uuid;
+
+    #[test]
+    fn personal_patch_repairs_legacy_redirects_and_reconciles_matching_titles() {
+        let incoming = Uuid::from_u128(1);
+        let existing = Uuid::from_u128(2);
+        let alias = Uuid::from_u128(3);
+        let unrelated = Uuid::from_u128(4);
+        let title =
+            |id, name| json!({"syncId":id,"name":name,"mediaType":"movie","subtype":"movie"});
+        let identity =
+            |id, name| json!({"itemId":id,"name":name,"mediaType":"movie","subtype":"movie"});
+        let base = CatalogStore::in_memory().unwrap().backup().unwrap();
+        let date = base["exportedAt"].as_str().unwrap();
+        let version = |clock| json!({"clock":clock,"deviceId":"test","operationId":Uuid::new_v4(),"modifiedAt":date});
+        let progress = |id, name, position| json!({"content":{"item":identity(id, name)},"position":position,"positionKind":"seconds","isCompleted":false,"updatedAt":date,"syncVersion":version(position)});
+        let mut legacy = base.clone();
+        legacy["catalog"]["items"] = json!([
+            title(existing, "Película"),
+            title(alias, "Título anterior"),
+            title(unrelated, "Sólo catálogo")
+        ]);
+        legacy["catalogRedirects"] =
+            json!([{"fromId":alias,"toId":existing,"syncVersion":version(1)}]);
+        legacy["progress"] = json!([
+            progress(alias, "Título anterior", 5),
+            progress(existing, "Película", 10)
+        ]);
+        assert!(crate::validate_backup(&legacy).is_err());
+        let mut patch = base.clone();
+        patch["catalog"]["items"] = json!([title(incoming, "Película")]);
+        patch["progress"] = json!([progress(incoming, "Película", 15)]);
+        patch["favoriteItemStates"] = json!([
+            {"item":identity(incoming, "Película"),"isFavorite":true,"syncVersion":version(16)}
+        ]);
+
+        let mut index = BackupRevisionIndex::default();
+        index.advance(None, &legacy, 1);
+        let merged = index
+            .apply_patch(legacy, &patch, 2, crate::MAX_DOCUMENT_BYTES)
+            .unwrap()
+            .unwrap();
+        crate::validate_backup(&merged).unwrap();
+        assert_eq!(merged["progress"].as_array().unwrap().len(), 1);
+        assert_eq!(merged["progress"][0]["position"], 15);
+        assert_eq!(
+            merged["progress"][0]["content"]["item"]["itemId"],
+            json!(incoming)
+        );
+        assert_eq!(
+            merged["favoriteItemStates"][0]["item"]["itemId"],
+            json!(incoming)
+        );
+        assert!(rows(&merged, "items").any(|item| item["syncId"] == json!(unrelated)));
+        assert!(index.changes(&merged, 1).is_none());
+    }
 
     #[test]
     fn list_delta_transfers_only_changed_members_and_preserves_other_members() {

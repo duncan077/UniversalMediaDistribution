@@ -199,6 +199,7 @@ impl CatalogStore {
            OR EXISTS(SELECT 1 FROM json_each(s.summary,'$.categories') tag WHERE tag.type='text' AND umd_adult_tag(tag.value))
            OR umd_adult_rating(CASE WHEN json_type(s.summary,'$.contentRating')='text' THEN s.summary->>'contentRating' END))
            WHERE is_adult IS NULL")?;
+        crate::thumbnails::remove_stored_placeholders(&tx)?;
         let profile = crate::profiles::initialize(&tx)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS rust_sync_origins(
@@ -1393,6 +1394,7 @@ fn encode_item(item: &CatalogItem, id: Uuid) -> Result<(String, String)> {
         metadata: item
             .metadata
             .iter()
+            .filter(|(key, value)| !crate::thumbnails::placeholder_artwork_field(key, value))
             .map(|(key, value)| (key.as_str(), value))
             .collect(),
     };

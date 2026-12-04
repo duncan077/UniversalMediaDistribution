@@ -551,13 +551,14 @@ pub(crate) fn without_items(document: &Value) -> Value {
 pub(crate) fn merge_patch_state(
     base: &Value,
     patch: &Value,
-    catalog: &CatalogDocument,
+    catalog: &mut CatalogDocument,
+    incoming: Option<&CatalogDocument>,
     output: &mut Value,
 ) -> Result<()> {
     let mut left = without_items(base);
     let mut right = without_items(patch);
     bind_legacy_targets(&mut left, catalog)?;
-    bind_legacy_targets(&mut right, catalog)?;
+    bind_legacy_targets(&mut right, incoming.unwrap_or(catalog))?;
     let mut redirects = Records::new();
     for doc in [&left, &right] {
         for row in rows(doc, "catalogRedirects") {
@@ -574,6 +575,26 @@ pub(crate) fn merge_patch_state(
         titles
             .redirects
             .insert(id(&row["fromId"])?, id(&row["toId"])?);
+    }
+    if let Some(incoming) = incoming {
+        let merged = crate::reconcile_catalog::merge(incoming, catalog, titles.redirects)?;
+        titles.redirects = merged.redirects;
+        let source =
+            json!({"deviceId":"00000000000000000000000000000000","exportedAt":patch["exportedAt"]});
+        for (from, to) in merged.new_redirects {
+            let version = legacy(
+                &source,
+                &Value::Null,
+                &format!("redirect:{}", from.simple()),
+            )?;
+            redirects.insert(
+                from.to_string(),
+                json!({"fromId":from,"toId":to,"syncVersion":version}),
+            );
+        }
+        catalog.items = merged.items;
+        catalog.validate()?;
+        output["catalog"]["items"] = serde_json::to_value(&catalog.items)?;
     }
     for item in &catalog.items {
         let key = item.id()?;
