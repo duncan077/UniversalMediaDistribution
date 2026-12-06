@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::{oneshot, Semaphore};
 use uuid::Uuid;
 
+mod quality;
+
 type ActiveRelays = HashMap<String, (Uuid, oneshot::Sender<()>)>;
 static ACTIVE: LazyLock<Mutex<ActiveRelays>> = LazyLock::new(Default::default);
 static URI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\bURI="([^"]*)""#).unwrap());
@@ -34,12 +36,14 @@ struct Relay {
     origin: String,
     resources: Arc<Mutex<HashMap<Uuid, Resource>>>,
     permits: Arc<Semaphore>,
+    quality: Option<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Auto,
     Hls,
+    HlsMaster,
     Subtitle,
     VlcSubtitle,
 }
@@ -70,7 +74,7 @@ impl Relay {
             return Err("La transmisión publicó demasiados recursos.".into());
         }
         let name = match kind {
-            Kind::Hls => "stream.m3u8",
+            Kind::Hls | Kind::HlsMaster => "stream.m3u8",
             Kind::Subtitle => "track.vtt",
             Kind::VlcSubtitle => "track.srt",
             Kind::Auto if url.path().to_ascii_lowercase().ends_with(".mp4") => "video.mp4",
@@ -160,17 +164,18 @@ pub async fn start(
     hls: bool,
     tracks: &[String],
 ) -> CommandResult<Source> {
-    start_relay(id, address, referer, hls, tracks.iter().map(|url| (url.as_str(), None))).await
+    start_relay(id, address, referer, hls, None, tracks.iter().map(|url| (url.as_str(), None))).await
 }
 
-pub async fn start_vlc(
+pub async fn start_native(
     id: Uuid,
     address: &str,
     referer: Option<&str>,
     hls: bool,
+    quality: Option<u16>,
     tracks: &[serde_json::Value],
 ) -> CommandResult<Source> {
-    start_relay(id, address, referer, hls, tracks.iter().map(|track| {
+    start_relay(id, address, referer, hls, quality, tracks.iter().map(|track| {
         (track["url"].as_str().unwrap_or_default(), Some(track["language"].as_str().unwrap_or_default()))
     })).await
 }
@@ -180,6 +185,7 @@ async fn start_relay<'a>(
     address: &str,
     referer: Option<&str>,
     hls: bool,
+    quality: Option<u16>,
     tracks: impl Iterator<Item = (&'a str, Option<&'a str>)>,
 ) -> CommandResult<Source> {
     let parse = |s: &str| {
@@ -201,9 +207,12 @@ async fn start_relay<'a>(
         ),
         resources: Default::default(),
         permits: Arc::new(Semaphore::new(6)),
+        quality,
     };
     let token = relay.token;
-    let root = if relay.page.is_some() {
+    let root = if quality.is_some() {
+        relay.link(parse(address)?, Kind::HlsMaster)?
+    } else if relay.page.is_some() {
         relay.link(parse(address)?, if hls { Kind::Hls } else { Kind::Auto })?
     } else {
         address.to_owned()
@@ -245,6 +254,15 @@ async fn start_relay<'a>(
         end_token(&id, token);
     });
     Ok(Source { url: root, tracks })
+}
+
+pub async fn native_qualities(address: Url, page: Option<&Url>) -> CommandResult<serde_json::Value> {
+    let response = crate::streams::relay_media(address, page, None).await?;
+    if !response.status().is_success() {
+        return Err("No se pudo consultar la calidad del video.".into());
+    }
+    let master = crate::streams::bounded_text(response, 2 << 20).await?;
+    Ok(serde_json::json!(quality::choices(&master)))
 }
 
 #[tauri::command]
@@ -388,7 +406,7 @@ async fn resource(
         .to_owned();
     let final_url = res.url().clone();
     let mime = mime.to_ascii_lowercase();
-    let is_list = resource.kind == Kind::Hls
+    let is_list = matches!(resource.kind, Kind::Hls | Kind::HlsMaster)
         || mime.contains("mpegurl")
         || final_url.path().to_ascii_lowercase().ends_with(".m3u8");
     if mime.starts_with("text/html") || mime.contains("json") || mime.contains("javascript") {
@@ -431,6 +449,14 @@ async fn resource(
     if is_list {
         let Ok(text) = crate::streams::bounded_text(res, 2 << 20).await else {
             return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let text = if resource.kind == Kind::HlsMaster {
+            let Some(filtered) = relay.quality.and_then(|id| quality::master(&text, id)) else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            filtered
+        } else {
+            text
         };
         let Ok(text) = relay.manifest(&final_url, &text) else {
             return StatusCode::BAD_GATEWAY.into_response();
@@ -494,6 +520,7 @@ mod tests {
             origin: "http://127.0.0.1:8181".into(),
             resources: Default::default(),
             permits: Arc::new(Semaphore::new(1)),
+            quality: None,
         };
         let rewritten=relay.manifest(&base,"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nlow/index.m3u8\n#EXTVLCOPT:http-referrer=outer\n").unwrap();
         assert!(!rewritten.contains("EXTVLCOPT") && !rewritten.contains("init.mp4"));

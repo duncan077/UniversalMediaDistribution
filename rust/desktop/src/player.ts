@@ -1,5 +1,6 @@
 import {formatMediaTime, nativePlayer} from "./native-player";
-import {attachPlaybackOverlay} from "./playback-overlay";
+import {attachPlaybackOverlay, subtitleSyncControls} from "./playback-overlay";
+import {subtitleCueTiming, subtitleDelay} from "./subtitle-timing";
 import {ui, displayTitle} from "./locale";
 import {readerMotion} from "./reader-motion";
 import {readerEdge} from "./reader-navigation";
@@ -365,15 +366,15 @@ export function contentControls(
     }
   }
 
+  const profileId = activeProfileId();
   const listView = options.view ?? {};
   let selectedSeason: number | "all" = listView.season === "all" || (listView.season !== undefined && seenSeasons.has(listView.season)) ? listView.season :
     highlightUnit?.seasonNumber != null && seenSeasons.has(highlightUnit.seasonNumber)
       ? highlightUnit.seasonNumber
       : "all";
-  let descending = listView.descending ?? false;
+  let descending = listView.descending ?? (getProfilePref(profileId, "unit-order") === "descending");
   let searchFilter = listView.search ?? "";
   let visibleLimit = listView.limit ?? 80;
-  const profileId = activeProfileId();
   const enabledLinks = new Set(Object.entries(item.onlineProviders ?? {})
     .filter(([id, external]) => external && providerEnabled(profileId, id))
     .map(([id]) => id));
@@ -1418,10 +1419,15 @@ export function contentControls(
     renderEntries();
   };
 
-  orderBtn.onclick = () => {
+  orderBtn.onclick = async () => {
     descending = !descending;
     orderBtn.textContent = descending ? ui("↓ Descendente") : ui("↑ Ascendente");
     renderEntries();
+    try {
+      await writeProfilePref("unit-order", descending ? "descending" : "ascending");
+    } catch (e) {
+      report(String(e), true);
+    }
   };
 
   showMoreBtn.onclick = () => {
@@ -1545,7 +1551,7 @@ export function contentControls(
 interface Subtitle { url: string; language: string; label: string; default: boolean }
 type VideoChoice = Stream & { label: string; embed?: boolean; provider?: string };
 interface PlaybackTransport {position:number; paused:boolean}
-interface PlaybackChoices { sources:VideoChoice[]; index:number; attempted:Set<number>; triedEngines?: Set<string>; engine?:string; dialog?:HTMLDialogElement; transport?:PlaybackTransport; discover?:boolean; subtitleSelection?:SubtitleSelection }
+interface PlaybackChoices { sources:VideoChoice[]; index:number; attempted:Set<number>; triedEngines?: Set<string>; engine?:string; dialog?:HTMLDialogElement; transport?:PlaybackTransport; discover?:boolean; subtitleSelection?:SubtitleSelection; nativeQuality?:number | null }
 export interface Stream { referer?:string;live?:boolean; url: string; hls: boolean; dash?: boolean; external?: boolean; tracks?: Subtitle[]; audioLanguage?: string }
 
 type WebAudioTracks = EventTarget & ArrayLike<{enabled: boolean; language: string; label: string}>;
@@ -1670,6 +1676,17 @@ function webVideoOverlay(
   let manual = false;
   let manualTrack: TextTrack | undefined;
   let previousRows: TextTrack[] = [];
+  let showingTrack: TextTrack | undefined;
+  const shiftCues = subtitleCueTiming();
+  const syncCues = () => { if (showingTrack) shiftCues(showingTrack, selection.delayMs ?? 0); };
+  const syncControls = subtitleSyncControls(delta => {
+    const delay = subtitleDelay(selection.delayMs, delta);
+    selection.delayMs = delay;
+    syncCues();
+    syncControls.update(delay);
+  });
+  syncControls.update(selection.delayMs ?? 0);
+  settings.append(syncControls.element);
   function applyCaptions(rows: TextTrack[], selected: TextTrack | undefined) {
     if (!rows.length) return;
     applyDashSubtitle(selected);
@@ -1695,7 +1712,11 @@ function webVideoOverlay(
         : manualSubtitle(rows.map(track => ({track, language:track.language, label:track.label, url:trackUrls.get(track)})), selection.manual)?.track;
       applyCaptions(rows, selected);
     }
-    captions.value = String(rows.findIndex(track => track.mode === "showing"));
+    const showing = rows.findIndex(track => track.mode === "showing");
+    captions.value = String(showing);
+    showingTrack = rows[showing];
+    syncControls.element.hidden = showing < 0;
+    syncCues();
   }
   captions.onchange = () => {
     manual = true;
@@ -1706,6 +1727,8 @@ function webVideoOverlay(
   const audioTracks = (media as HTMLVideoElement & {audioTracks?: WebAudioTracks}).audioTracks;
   for (const event of ["addtrack", "removetrack", "change"]) audioTracks?.addEventListener(event, updateCaptions, options);
   media.addEventListener("loadedmetadata", updateCaptions, options);
+  media.addEventListener("load", syncCues, {...options,capture:true});
+  media.addEventListener("timeupdate", syncCues, options);
   for (const event of ["addtrack", "removetrack", "change"]) media.textTracks.addEventListener(event, updateCaptions, options);
   for (const event of ["play", "pause", "ended"]) media.addEventListener(event, updatePlayback, options);
   for (const event of ["timeupdate", "durationchange", "loadedmetadata"]) media.addEventListener(event, updateTime, options);
@@ -1880,7 +1903,8 @@ async function play(
 
     let switching = false;
     let getTransport = ():PlaybackTransport | undefined => choices?.transport;
-    const switchTo = async (next:Stream,index:number,engine:string,discover=false) => {
+    const switchTo = async (next:Stream,index:number,engine:string,discover=false,
+      nativeQuality = index === playback.index && engine !== "web" ? playback.nativeQuality : null) => {
       if (!dialog.open) return;
       const transport = getTransport();
       document.removeEventListener("fullscreenchange", syncFullscreen);
@@ -1889,7 +1913,7 @@ async function play(
       dialog.addEventListener("close",interrupted,{once:true});
       cleanup(true); dialog.replaceChildren();
       try {
-        await play(entry,kind,[next.url],report,next.hls,next,chapterNav,{...playback, dialog, index, engine,transport,discover,
+        await play(entry,kind,[next.url],report,next.hls,next,chapterNav,{...playback, dialog, index, engine,transport,discover,nativeQuality,
           triedEngines: index === playback.index ? triedEngines : undefined});
       } catch(e){ dialog.close();dialog.remove();report(String(e),true); }
       finally {dialog.removeEventListener("close",interrupted);}
@@ -1914,7 +1938,7 @@ async function play(
                 const transport = getTransport();
                 dialog.close();
                 await openProviderSession(next.providerPlayer, {...entry, target: entry.target}, report, chapterNav,
-                  {...playback,index:i,engine:engines.value,transport,dialog:undefined,triedEngines:undefined,discover:false});
+                  {...playback,index:i,engine:engines.value,transport,dialog:undefined,triedEngines:undefined,discover:false,nativeQuality:null});
               }
               return;
             }
@@ -1926,6 +1950,11 @@ async function play(
     };
     const failed = (message:string) => {
       if(switching || !dialog.open || !header.isConnected)return;
+      if (playback.nativeQuality != null) {
+        switching = true;
+        void switchTo(currentStream, playback.index, engines.value, false, null);
+        return;
+      }
       const alternates = (android && isHls) || isDash ? ["vlc", "web"] : ["web", "vlc"];
       const alternate = alternates.find(engine => !triedEngines.has(engine));
       if (alternate) {
@@ -1982,6 +2011,13 @@ async function play(
         (position, ended) => { if (entry.target) persist(entry.target, position, "seconds", ended, error); }, failed, isDash ? undefined : stream?.referer, Boolean(isHls),
         {engines,servers,wireless,fullscreenButton:fsBtn,initiallyPaused:detached ?? false, discover:playback.discover,followRoom,
           subtitleLanguage,audioLanguage:stream?.audioLanguage,subtitleSelection,
+          quality:playback.nativeQuality,
+          changeQuality:quality=>{
+            if(switching || !dialog.open || quality === (playback.nativeQuality ?? null))return false;
+            switching=true;
+            void switchTo(currentStream,playback.index,engines.value,false,quality);
+            return true;
+          },
           startCast:()=>{if(!switching){switching=true;void switchTo(currentStream, playback.index, "vlc", true);}}},
       );
       const device = bindDevicePlayback(entry.label,reference,entry.incoming,{
@@ -2230,8 +2266,8 @@ async function play(
   let page = Math.max(1, Math.floor(saved?.positionKind === "page" ? saved.position : 1));
   let pages = safeUrls.length;
   let shownPage = 0;
-  const defaultMode = getProfilePref(profileId, "reader-mode") === "continuous" ? "continuous" : "paged";
-  let readingMode: "paged" | "continuous" = defaultMode;
+  const preferredMode = getProfilePref(profileId, "reader-mode");
+  let readingMode: "paged" | "continuous" = preferredMode === "continuous" ? "continuous" : "paged";
   let zoomPercent = Math.min(200, Math.max(50, Number(getProfilePref(profileId,"reader-zoom")) || 100));
   let epubFontRem = Math.min(2,Math.max(.85,Number(getProfilePref(profileId,"epub-font")) || 1.12));
 
@@ -2253,12 +2289,12 @@ async function play(
   const modeGroup = node("div", undefined, "segmented-control");
   modeGroup.setAttribute("role", "group");
   modeGroup.setAttribute("aria-label", ui("Modo de lectura"));
-  const pagedBtn = node("button", ui("Una página"), "seg-btn active");
+  const pagedBtn = node("button", ui("Una página"), readingMode === "paged" ? "seg-btn active" : "seg-btn");
   pagedBtn.type = "button";
-  pagedBtn.setAttribute("aria-pressed", "true");
-  const contBtn = node("button", ui("Continua"), "seg-btn");
+  pagedBtn.setAttribute("aria-pressed", String(readingMode === "paged"));
+  const contBtn = node("button", ui("Continua"), readingMode === "continuous" ? "seg-btn active" : "seg-btn");
   contBtn.type = "button";
-  contBtn.setAttribute("aria-pressed", "false");
+  contBtn.setAttribute("aria-pressed", String(readingMode === "continuous"));
   modeGroup.append(pagedBtn, contBtn);
 
   // Zoom controls (images / pdf) OR Font size controls (EPUB)
@@ -2525,7 +2561,7 @@ async function play(
     viewport.addEventListener("wheel", event => {
       if (event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
       if (event.deltaY < 0) { edge.observe(false); return; }
-      if (edge.wheel(event.timeStamp, atBottom(), turnDown)) event.preventDefault();
+      if (edge.wheel(event.timeStamp, atBottom, turnDown)) event.preventDefault();
     }, {passive:false});
     let touchStart: {x:number;y:number;atEdge:boolean} | undefined;
     viewport.addEventListener("touchstart", event => {
@@ -2600,13 +2636,16 @@ async function play(
     };
 
     const switchMode = async (nextMode: "paged" | "continuous") => {
-      if (readingMode === nextMode) return;
       pagedBtn.disabled = contBtn.disabled = true;
       try {
         await writeProfilePref("reader-mode", nextMode);
-        if (entry.target) await invokeProfile("reader_mode", { id: entry.target.itemId, mode: nextMode });
+        if (readingMode === nextMode) return;
         readingMode = nextMode;
-        if (!closed) await applyMode();
+        try {
+          if (entry.target) await invokeProfile("reader_mode", { id: entry.target.itemId, mode: nextMode });
+        } finally {
+          if (!closed) await applyMode();
+        }
       } catch (e) {
         error(e);
       } finally {
@@ -2614,14 +2653,13 @@ async function play(
       }
     };
 
-    pagedBtn.onclick = () => void switchMode("paged");
-    contBtn.onclick = () => void switchMode("continuous");
-
-    if (entry.target) {
-      const savedMode = await invokeProfile<string>("reader_mode", { id: entry.target.itemId, mode: null, fallback: defaultMode }).catch(() => defaultMode);
+    if (entry.target && preferredMode !== "paged" && preferredMode !== "continuous") {
+      const savedMode = await invokeProfile<string>("reader_mode", { id: entry.target.itemId, mode: null }).catch(() => "paged");
       readingMode = savedMode === "continuous" ? "continuous" : "paged";
     }
     if (closed) return;
+    pagedBtn.onclick = () => void switchMode("paged");
+    contBtn.onclick = () => void switchMode("continuous");
     await applyMode();
   } catch (e) {
     if (!closed) error(e);

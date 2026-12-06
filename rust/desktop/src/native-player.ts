@@ -2,20 +2,24 @@ import {invoke} from "./bridge";
 import {ui} from "./locale";
 import {ProviderMedia} from "./provider-playback";
 import {attachPartyPlayer} from "./party";
-import {attachPlaybackOverlay} from "./playback-overlay";
+import {attachPlaybackOverlay, subtitleSyncControls} from "./playback-overlay";
 import {nativeSourceUrl} from "./safety";
 import {automaticSubtitle, manualSubtitle, trackLanguage, type SubtitleSelection} from "./subtitle-language";
+import {subtitleDelay} from "./subtitle-timing";
 import type {Target} from "./player";
 
 type Track = {id:number;name:string;language?:string;url?:string};
 type TrackKind = "audio" | "subtitle";
+type Quality = {id:number;height:number | null;bandwidth:number | null};
 interface State {closed?:boolean;error?:string;trackFailed?:boolean;ready?:boolean;initialPositionHandled?:boolean;pointerMoved?:boolean;paused:boolean;ended:boolean;duration:number;position:number;
-  audio?:Track[];subtitle?:Track[];selectedAudio:number;selectedSubtitle:number;renderers?:Track[];selectedRenderer?:number;rendererFailed?:boolean}
+  audio?:Track[];subtitle?:Track[];selectedAudio:number;selectedSubtitle:number;renderers?:Track[];selectedRenderer?:number;rendererFailed?:boolean;
+  subtitleDelaySupported?:boolean;subtitleDelayFailed?:boolean;qualities?:Quality[]}
 interface PlayerOptions {
   engines:HTMLSelectElement; servers?:HTMLSelectElement; wireless?:HTMLButtonElement;
   fullscreenButton:HTMLButtonElement;
   initiallyPaused:boolean; discover?:boolean; followRoom:boolean; startCast:()=>void;
   subtitleLanguage?:string; audioLanguage?:string; subtitleSelection?:SubtitleSelection;
+  quality?:number | null; changeQuality:(quality:number | null)=>boolean;
 }
 
 export function formatMediaTime(seconds: number): string {
@@ -154,10 +158,20 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
   const externalCaptions = android
     ? sidecars.slice(0,100).map((track,i) => ({id:-2-i,name:track.label || track.language || ui("Subtítulos"),language:track.language,url:track.url})) : [];
   const audioField = field(ui("Audio"), audio), subtitleField = field(ui("Subtítulos"), subs);
+  const syncControls = subtitleSyncControls(adjustSubtitles);
+  const qualities = document.createElement("select");
+  qualities.setAttribute("aria-label", ui("Calidad de video"));
+  const qualityField = field(ui("Calidad"), qualities);
+  qualityField.hidden = true;
+  qualities.onchange = () => {
+    if (!options.changeQuality(qualities.value === "" ? null : Number(qualities.value))) {
+      qualities.value = options.quality == null ? "" : String(options.quality);
+    }
+  };
   if (tv) settings.append(subtitleField, audioField);
   if(options.servers && options.servers.options.length > 1) settings.append(field(ui("Servidor"), options.servers));
   if (!tv) settings.append(audioField, subtitleField);
-  settings.append(field(ui("Motor"),options.engines));
+  settings.append(syncControls.element, qualityField, field(ui("Motor"),options.engines));
 
   let closed=false, fatal=false, started=false, restoring=false, restored=false, timer=0, lastSave=Date.now(), state:State|undefined;
   let queue=Promise.resolve(),previousBox="",seeks=0,plays=0,pauses=0,failures=0;
@@ -169,6 +183,9 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
     subtitle: {pending:false,revision:0},
   };
   const selection = options.subtitleSelection ?? {};
+  let delayTrack: number | undefined;
+  let qualityRequested = false;
+  syncControls.update(selection.delayMs ?? 0);
   let manualHere = false, initialStart = true;
   let resumeTarget: number | undefined, startupDeadline = performance.now() + 20_000;
   let audioRows: Track[] = [], subtitleRows: Track[] = [];
@@ -283,6 +300,33 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
     });
     queue = task.catch(fail);
     return task;
+  }
+
+  function adjustSubtitles(delta: number) {
+    queue = queue.then(async () => {
+      if (closed || fatal || !state?.subtitleDelaySupported) return;
+      const value = subtitleDelay(selection.delayMs, delta);
+      const result = await call("subtitleDelay", {value});
+      if (closed || result.closed) return;
+      if (result.error || result.subtitleDelayFailed) throw new Error(ui("No se pudo sincronizar el subtítulo."));
+      selection.delayMs = value;
+      syncControls.update(value);
+    }).catch(e => { if (delta && !closed) fail(e); });
+  }
+
+  async function loadQualities() {
+    try {
+      const result = await call("qualities", {source:nativeSourceUrl(address),referer});
+      if (closed || !result.qualities || result.qualities.length < 2) return;
+      const rows = result.qualities.map(({id,height,bandwidth}) => {
+        const bitrate = bandwidth ? `${Math.round(bandwidth / 1000)} kb/s` : "";
+        const label = [height ? `${height}p` : "", bitrate].filter(Boolean).join(" · ");
+        return new Option(label || ui("Calidad {0}", id + 1), String(id));
+      });
+      qualities.replaceChildren(new Option(ui("Calidad automática"), ""), ...rows);
+      qualities.value = options.quality == null ? "" : String(options.quality);
+      qualityField.hidden = false;
+    } catch { /* The current source remains playable without a quality list. */ }
   }
 
   async function selectTrack(kind: TrackKind, value: number, automatic = false) {
@@ -418,6 +462,12 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
       if (trackChanges.subtitle.pending || revisions.subtitle !== trackChanges.subtitle.revision) s.selectedSubtitle = state.selectedSubtitle;
     }
     state=s;
+    syncControls.element.hidden = !s.subtitleDelaySupported;
+    if (!s.subtitleDelaySupported) delayTrack = undefined;
+    else if (delayTrack !== s.selectedSubtitle) {
+      delayTrack = s.selectedSubtitle;
+      if (selection.delayMs) adjustSubtitles(0);
+    }
     if (Array.isArray(s.renderers)) {
       const rows = [{id:0,name:ui("Este dispositivo")}, ...s.renderers];
       const signature = JSON.stringify(rows);
@@ -428,8 +478,13 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
       }
       devices.value = String(s.selectedRenderer ?? 0);
     }
+    if (s.selectedRenderer !== undefined) qualities.disabled = s.selectedRenderer !== 0;
     if (s.rendererFailed) castStatus.textContent = ui("No se pudo cambiar de pantalla.");
     if (!s.ready) return;
+    if (hls && !qualityRequested) {
+      qualityRequested = true;
+      void loadQualities();
+    }
     if (!restored) {
       if (initialStart && hls && resume > 0 && !s.duration) return;
       if (resumeTarget !== undefined && Math.abs(s.position - resumeTarget) > 6) return;
@@ -514,7 +569,7 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
       const initialRect=box();
       previousBox=JSON.stringify(initialRect);
       const tracks = !android && engine === "vlc" ? sidecars.map(track => ({url:track.url,language:trackLanguage(track.language, track.label)})) : [];
-      const result=await call("start",{engine,source:nativeSourceUrl(address),hls,referer,tracks,box:initialRect,
+      const result=await call("start",{engine,source:nativeSourceUrl(address),hls,referer,tracks,box:initialRect,quality:options.quality,
         resumePosition:resume,initiallyPaused:pauseAfterSwitch});started=true;
       if(closed){await call("close");return;}
       update(result);
@@ -543,7 +598,7 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
       overlay?.close(preserveFullscreen);
       controls.remove();
       if(restored&&state?.ready)save(state.position,state.ended);
-      if(started || referer)void call("close").catch(()=>{});
+      if(started || referer || options.quality != null)void call("close").catch(()=>{});
     },
   };
 }

@@ -106,6 +106,16 @@ pub async fn native_playback(
     }
     let id =
         uuid::Uuid::parse_str(args["id"].as_str().unwrap_or("")).map_err(|_| "Sesión inválida.")?;
+    if operation == "qualities" {
+        let address = reqwest::Url::parse(args["source"].as_str().unwrap_or(""))
+            .ok().filter(umd_core::public_url::web_url).ok_or("Fuente HLS pública inválida.")?;
+        let page = args["referer"].as_str().and_then(|value| reqwest::Url::parse(value).ok())
+            .filter(umd_core::public_url::web_url);
+        let qualities = tokio::time::timeout(std::time::Duration::from_secs(12),
+            crate::hls_proxy::native_qualities(address, page.as_ref()))
+            .await.map_err(|_| "No se pudo consultar la calidad del video.")??;
+        return Ok(serde_json::json!({"qualities":qualities}));
+    }
     #[cfg(windows)]
     if operation == "wireless" {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -149,6 +159,8 @@ pub async fn native_playback(
             });
         }
         let address = args["source"].as_str().unwrap_or("");
+        let hls = args["hls"] == true;
+        let quality = hls.then(|| args["quality"].as_u64().filter(|v| *v < 64).map(|v| v as u16)).flatten();
         let download = reqwest::Url::parse(address)
             .ok()
             .filter(|u| u.scheme() == "umdstream" || u.host_str() == Some("umdstream.localhost"));
@@ -165,9 +177,9 @@ pub async fn native_playback(
         } else {
             source(&window, address)?
         };
-        if args["engine"] == "vlc" && args["tracks"].as_array().is_some_and(|tracks| !tracks.is_empty()) {
-            let tracks = args["tracks"].as_array().unwrap();
-            match crate::hls_proxy::start_vlc(id, &playback, referer, args["hls"] == true, tracks).await {
+        let tracks = args["tracks"].as_array().filter(|_| args["engine"] == "vlc").map_or(&[][..], Vec::as_slice);
+        if quality.is_some() || !tracks.is_empty() {
+            match crate::hls_proxy::start_native(id, &playback, referer, hls, quality, tracks).await {
                 Ok(relay) => {
                     playback = relay.url;
                     if let Some(tracks) = args["tracks"].as_array_mut() {
@@ -176,7 +188,7 @@ pub async fn native_playback(
                         }
                     }
                 }
-                Err(error) if referer.is_some() => return Err(error),
+                Err(error) if referer.is_some() || quality.is_some() => return Err(error),
                 Err(_) => {}
             }
         } else if let Some(referer) = referer {

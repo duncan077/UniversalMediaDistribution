@@ -4,6 +4,30 @@ import {ui} from "./locale";
 const idleDelay = 4000;
 const tvActions = "button:enabled, select:enabled, input[type=range]:enabled, summary, a[href]";
 
+export function subtitleSyncControls(adjust: (deltaMs: number) => void) {
+  const element = document.createElement("div"), offset = document.createElement("output");
+  element.className = "native-subtitle-sync";
+  element.setAttribute("role", "group");
+  element.setAttribute("aria-label", ui("Sincronizar subtítulos"));
+  element.hidden = true;
+  offset.setAttribute("aria-live", "polite");
+  const button = (seconds: number) => {
+    const control = document.createElement("button");
+    control.type = "button";
+    control.className = "quiet-btn";
+    control.textContent = `${seconds < 0 ? "−" : "+"}${Math.abs(seconds)} s`;
+    control.title = ui(seconds < 0 ? "Adelantar subtítulos {0} s" : "Retrasar subtítulos {0} s", Math.abs(seconds));
+    control.setAttribute("aria-label", control.title);
+    control.onclick = () => adjust(seconds * 1000);
+    return control;
+  };
+  element.append(button(-5), button(-1), offset, button(1), button(5));
+  return {element, update(delayMs: number) {
+    const seconds = delayMs / 1000;
+    offset.textContent = `${seconds > 0 ? "+" : ""}${seconds} s`;
+  }};
+}
+
 export function tvExitConfirmation(dialog: HTMLDialogElement) {
   const hint = document.createElement("div");
   hint.className = "playback-exit-hint";

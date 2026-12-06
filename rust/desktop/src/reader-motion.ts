@@ -89,7 +89,9 @@ export function readerMotion(view: HTMLElement, toolbar: HTMLElement) {
     const delta = e.clientY - origin;
     velocity = Math.sign(delta) * Math.min(1200, Math.max(0, Math.abs(delta) - 12) * 4);
   }, options);
-  view.addEventListener("wheel", stop, {...options, passive:true});
+  view.addEventListener("wheel", () => {
+    if (motion || pointer !== null) stop();
+  }, {...options, passive:true});
   window.addEventListener("blur", stop, options);
   document.addEventListener("visibilitychange", () => {if (document.hidden) stop();}, options);
   dialog.addEventListener("cancel", e => {if (motion) {e.preventDefault();stop();}}, options);

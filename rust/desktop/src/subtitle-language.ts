@@ -1,7 +1,7 @@
 export const subtitleLanguageKey = "subtitle-language";
 
 type SubtitleTrack = {language?: string | null; label?: string | null; url?: string};
-export type SubtitleSelection = {manual?: SubtitleTrack | null};
+export type SubtitleSelection = {manual?: SubtitleTrack | null; delayMs?: number};
 
 export const subtitleLanguages = [
   "ar", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "en-GB", "en-US",

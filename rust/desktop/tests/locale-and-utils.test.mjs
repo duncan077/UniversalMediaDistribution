@@ -6,6 +6,7 @@ import {recentCatalog, unifyCatalog} from "../src/catalog-union.ts";
 import {adultFilterKey, hideAdult, isAdultTitle} from "../src/content-filter.ts";
 import {readerEdge} from "../src/reader-navigation.ts";
 import {automaticSubtitle, manualSubtitle, preferredSubtitleLanguage, trackLanguage} from "../src/subtitle-language.ts";
+import {subtitleCueTiming, subtitleDelay} from "../src/subtitle-timing.ts";
 import {
   isHttpsUrl,
   mediaUrl,
@@ -73,30 +74,40 @@ test("recent additions sort both catalogs by their latest activity and keep the 
 test("wheel momentum reaches the reader edge without turning the page", () => {
   const edge = readerEdge();
   let turns = 0;
+  let atBottom = false;
+  let edgeChecks = 0;
+  const checkBottom = () => { edgeChecks++; return atBottom; };
   const advance = () => {
     turns++;
     edge.observe(false);
     return true;
   };
 
-  assert.equal(edge.wheel(0, false, advance), false);
+  assert.equal(edge.wheel(0, checkBottom, advance), false);
+  atBottom = true;
   edge.observe(true);
-  assert.equal(edge.wheel(60, true, advance), false);
-  assert.equal(edge.wheel(215, true, advance), false);
+  assert.equal(edge.wheel(60, checkBottom, advance), false);
+  assert.equal(edge.wheel(215, checkBottom, advance), false);
   assert.equal(turns, 0);
 
-  assert.equal(edge.wheel(450, true, advance), true);
-  assert.equal(edge.wheel(500, false, advance), true);
+  assert.equal(edge.wheel(450, checkBottom, advance), true);
+  atBottom = false;
+  assert.equal(edge.wheel(500, checkBottom, advance), false);
+  atBottom = true;
+  edge.observe(true);
+  assert.equal(edge.wheel(550, checkBottom, advance), false);
   assert.equal(turns, 1);
+  assert.equal(edgeChecks, 2);
 });
 
 test("an image that fits the reader still requires two downward gestures", () => {
   const edge = readerEdge();
   const advance = () => true;
+  const atBottom = () => true;
 
-  assert.equal(edge.wheel(0, true, advance), false);
-  assert.equal(edge.wheel(90, true, advance), false);
-  assert.equal(edge.wheel(350, true, advance), true);
+  assert.equal(edge.wheel(0, atBottom, advance), false);
+  assert.equal(edge.wheel(90, atBottom, advance), false);
+  assert.equal(edge.wheel(350, atBottom, advance), true);
 });
 
 test("a swipe only turns the page if it starts at an already reached edge", () => {
@@ -118,6 +129,22 @@ test("automatic subtitles use the configured language or the device locale", () 
   assert.equal(preferredSubtitleLanguage("off", "es-AR"), undefined);
   assert.equal(trackLanguage("jpn"), "ja");
   assert.equal(trackLanguage("und", "Track 2 - [Spanish]"), "es");
+});
+
+test("subtitle offsets apply to original timings and to newly loaded cues", () => {
+  const cue = {startTime:3,endTime:7};
+  const track = {cues:[cue]};
+  const apply = subtitleCueTiming();
+  apply(track, subtitleDelay(undefined, -5000));
+  assert.deepEqual(cue, {startTime:0,endTime:2});
+  apply(track, 1000);
+  assert.deepEqual(cue, {startTime:4,endTime:8});
+  const later = {startTime:12,endTime:14};
+  track.cues.push(later);
+  apply(track, 1000);
+  assert.deepEqual(later, {startTime:13,endTime:15});
+  apply(track, 0);
+  assert.deepEqual(track.cues, [{startTime:3,endTime:7},{startTime:12,endTime:14}]);
 });
 
 test("automatic subtitles require a different known audio language and a compatible track", () => {

@@ -312,6 +312,15 @@ impl Player {
                     return Ok(json!({"trackFailed":true}));
                 }
             }
+            "subtitleDelay" => {
+                let set = symbol::<unsafe extern "C" fn(Handle, i64) -> c_int>(
+                    &self.lib, b"libvlc_video_set_spu_delay",
+                )?;
+                let delay = a["value"].as_i64().unwrap_or_default().clamp(-300_000, 300_000);
+                if self.selected != 0 || set(self.player, delay * 1000) != 0 {
+                    return Ok(json!({"subtitleDelayFailed":true}));
+                }
+            }
             _ => {}
         }
         let read = |name: &[u8]| -> CommandResult<c_int> {
@@ -339,11 +348,13 @@ impl Player {
         } else {
             HashMap::new()
         };
+        let subtitle = read(b"libvlc_video_get_spu")?;
         Ok(
             json!({"renderers":self.discovery.as_ref().map(|d|d.list()),"selectedRenderer":self.selected,"position":seconds(b"libvlc_media_player_get_time")?,"duration":seconds(b"libvlc_media_player_get_length")?,
           "ready":matches!(state,3|4|6),"ended":state==6,"paused":state!=3,"pointerMoved":pointer_moved,
           "audio":self.tracks(b"libvlc_audio_get_track_description",0,&languages)?,"subtitle":self.tracks(b"libvlc_video_get_spu_description",2,&languages)?,
-          "selectedAudio":read(b"libvlc_audio_get_track")?,"selectedSubtitle":read(b"libvlc_video_get_spu")?}),
+          "selectedAudio":read(b"libvlc_audio_get_track")?,"selectedSubtitle":subtitle,
+          "subtitleDelaySupported":subtitle >= 0 && self.selected == 0}),
         )
     }
 }

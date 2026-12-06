@@ -100,6 +100,7 @@ class NativePlayback(private val owner: MainActivity) {
   private data class Cue(val start: Long, val end: Long, val text: String)
   private var captions = emptyList<Cue>()
   private var externalTrack = -1
+  private var subtitleDelayMs = 0L
   private var captionView: TextView? = null
   private val subtitleTypes = intArrayOf(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT,
     MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
@@ -168,7 +169,7 @@ class NativePlayback(private val owner: MainActivity) {
     if (externalTrack >= -1 || !ready) return
     val player = system
     val v = vlc
-    val now = (player?.currentPosition?.toLong() ?: v?.time ?: return).coerceAtLeast(0)
+    val now = (player?.currentPosition?.toLong() ?: v?.time ?: return).coerceAtLeast(0) - subtitleDelayMs
     val index = captions.binarySearchBy(now) { it.start }
     val previous = if (index >= 0) index else -index - 2
     val cue = captions.getOrNull(previous)?.takeIf { now < it.end }
@@ -182,7 +183,7 @@ class NativePlayback(private val owner: MainActivity) {
   fun close() {
     pendingStart = null
     ui.removeCallbacks(captionTick)
-    captions = emptyList(); externalTrack = -1; captionView = null
+    captions = emptyList(); externalTrack = -1; subtitleDelayMs = 0; captionView = null
     val oldSystem = system; system = null
     val oldVlc = vlc; vlc = null
     oldVlc?.let { it.setEventListener(null); it.detachViews() }
@@ -422,6 +423,16 @@ class NativePlayback(private val owner: MainActivity) {
           }.getOrDefault(false)
           if (!changed) return result.put("trackFailed", true)
         }
+        "subtitleDelay" -> {
+          if (!ready || selectedDevice != 0) return result.put("subtitleDelayFailed", true)
+          val offset = a.getLong("value").coerceIn(-300_000L, 300_000L)
+          if (externalTrack < -1) {
+            subtitleDelayMs = offset
+            updateCaptionClock()
+          } else if (v == null || v.spuTrack < 0 || !v.setSpuDelay(offset * 1000)) {
+            return result.put("subtitleDelayFailed", true)
+          }
+        }
       }
       if(error.isNotEmpty()) return result.put("error",error)
       if (rendererFailed) {
@@ -463,9 +474,11 @@ class NativePlayback(private val owner: MainActivity) {
         .put("duration",if(ready) ((player?.duration?.toLong() ?: v?.length ?: 0L).coerceAtLeast(0)/1000.0) else 0)
         .put("paused",!(ready && (player?.isPlaying ?: v?.isPlaying ?: false))).put("ready",ready)
         .put("ended",ended).put("initialPositionHandled",initialPositionHandled)
+        .put("subtitleDelaySupported", ready && selectedDevice == 0 && (externalTrack < -1 || (v?.spuTrack ?: -1) >= 0))
         .put("selectedAudio",if(ready) (v?.audioTrack ?: player?.getSelectedTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) ?: -1) else -1)
         .put("selectedSubtitle",if(ready) (if (externalTrack < -1) externalTrack else v?.spuTrack ?: player?.let(::selectedSubtitle) ?: -1) else -1)
     } catch (_:Exception) {
+      if (op == "subtitleDelay") return result.put("subtitleDelayFailed", true)
       if (op == "audio" || op == "subtitle") return result.put("trackFailed", true)
       if (op == "start") close()
       return result.put("error", "Playback")

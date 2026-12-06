@@ -2067,6 +2067,23 @@
   background-color: #1a2438;
   color: var(--paper);
 }
+.native-field[hidden] {
+  display: none;
+}
+.native-subtitle-sync:not([hidden]) {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.native-subtitle-sync output {
+  min-width: 4ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.native-subtitle-sync button {
+  white-space: nowrap;
+}
 .native-cast {
   display: inline-flex;
   flex-wrap: wrap;
