@@ -159,7 +159,10 @@ pub(crate) fn host_referer(url: &Url) -> Option<Url> {
     let host = url.host_str()?.to_ascii_lowercase();
     let candidate = if host.contains("olympus") {
         "https://olympusbiblioteca.com/"
-    } else if host == "img2mw.xyz" || host.contains("manhwaweb") || host.contains("mweb") {
+    } else if matches!(host.as_str(), "img1mw.xyz" | "img2mw.xyz")
+        || host.contains("manhwaweb")
+        || host.contains("mweb")
+    {
         "https://manhwaweb.com/"
     } else if host.contains("zonatmo") || host.contains("lectortmo") || host.contains("tmofans") {
         "https://zonatmo.com/"
@@ -181,6 +184,15 @@ pub(crate) fn host_referer(url: &Url) -> Option<Url> {
         return None;
     };
     Url::parse(candidate).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn manhwaweb_reader_uses_the_site_referer_for_both_image_hosts() {
+    for host in ["img1mw.xyz", "img2mw.xyz"] {
+        let page = Url::parse(&format!("https://{host}/chapter/page.webp")).unwrap();
+        assert_eq!(host_referer(&page).unwrap().as_str(), "https://manhwaweb.com/");
+    }
 }
 
 async fn read_bounded(mut response: reqwest::Response) -> CommandResult<Vec<u8>> {

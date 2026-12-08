@@ -2725,6 +2725,11 @@ body:has(> .player-dialog.has-native-video-plane[open]) > :is(main, #rail-host, 
   font-weight: 600;
   color: var(--accent-text);
 }
+.television .provider-hit-card > details > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
 .provider-alt-list {
   list-style: none;
   margin: 8px 0 0;

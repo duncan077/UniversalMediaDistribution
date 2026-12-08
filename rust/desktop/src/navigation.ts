@@ -2,7 +2,25 @@ import { exit, onBackButtonPress } from "@tauri-apps/api/app";
 import { flushProgress } from "./player";
 import { canGoBack, goBack } from "./router";
 
+function canFocus(target: HTMLElement) {
+  if (target.closest("[hidden], [inert]")) return false;
+  for (let section = target.closest("details:not([open])"); section;
+    section = section.parentElement?.closest("details:not([open])") ?? null) {
+    if (!section.querySelector(":scope > summary")?.contains(target)) return false;
+  }
+  return target.getClientRects().length > 0;
+}
+
 function uniformNeighbor(current: HTMLElement, key: string, interactive: string) {
+  const editions = current.closest(".provider-hit-card > details[open]");
+  if (editions && (key === "ArrowDown" || key === "ArrowUp")) {
+    const summary = editions.querySelector<HTMLElement>(":scope > summary");
+    const options = Array.from(editions.querySelectorAll<HTMLElement>(":scope > .provider-alt-list button:enabled"))
+      .filter(canFocus);
+    if (current === summary && key === "ArrowDown") return options[0];
+    const index = options.indexOf(current);
+    if (index >= 0) return key === "ArrowDown" ? options[index + 1] : options[index - 1] ?? summary;
+  }
   const card = current.closest<HTMLElement>(".entry-card, .shelf-row > .card, [data-virtual-index]");
   if (!card?.parentElement) return;
   if (key === "ArrowRight" && current.matches(".entry-select")) {
@@ -100,7 +118,7 @@ export function setupNavigation() {
     const insideRoot = current instanceof HTMLElement && current !== document.body && current !== document.documentElement && current.isConnected
       && (dialog ? dialog.contains(current) : !current.closest("[data-page][hidden]"));
     if (!insideRoot) {
-      const first = candidates().find(el => el.getClientRects().length > 0 && !el.closest("[inert]"));
+      const first = candidates().find(canFocus);
       if (first) {
         event.preventDefault();
         first.focus();
@@ -111,7 +129,7 @@ export function setupNavigation() {
     if (!dialog && event.key === "ArrowRight" && page?.id === "page-catalog" &&
         current.matches("#rail .nav-item[aria-current='page']")) {
       const title = Array.from(page.querySelectorAll<HTMLButtonElement>(".open-title:enabled"))
-        .find(button => button.getClientRects().length > 0 && !button.closest("[inert]"));
+        .find(canFocus);
       if (title) {
         event.preventDefault();
         title.focus({preventScroll: true});
@@ -131,7 +149,7 @@ export function setupNavigation() {
     }
     if (horizontal && current.matches("input:not([readonly]):not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset]), textarea") || !horizontal && current.matches("select")) return;
     const neighbor = uniformNeighbor(current, event.key, interactive);
-    if (neighbor && !neighbor.closest("[inert]") && neighbor.getClientRects().length) {
+    if (neighbor && canFocus(neighbor)) {
       event.preventDefault();
       neighbor.focus({preventScroll: true});
       neighbor.scrollIntoView({block: "nearest", inline: "nearest"});
@@ -142,7 +160,7 @@ export function setupNavigation() {
     let best: HTMLElement | undefined;
     let bestScore = Infinity;
     for (const target of candidates()) {
-      if (target === current || !target.getClientRects().length || target.closest("[inert]")) continue;
+      if (target === current || !canFocus(target)) continue;
       const to = target.getBoundingClientRect();
       const dx = (to.left + to.right - from.left - from.right) / 2;
       const dy = (to.top + to.bottom - from.top - from.bottom) / 2;

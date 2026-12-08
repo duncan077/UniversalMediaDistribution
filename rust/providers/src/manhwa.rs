@@ -200,33 +200,65 @@ fn chapter_routes(base: &Url, v: &Value) -> Result<BTreeMap<String, (String, i64
         if key.is_empty() {
             continue;
         }
-        let Some(url) = e["link"]
-            .as_str()
-            .and_then(|s| base.join(s).ok())
-            .filter(|u| u.origin() == base.origin())
-        else {
-            continue;
-        };
-        let Some(route) = url
-            .path()
-            .trim_end_matches('/')
-            .strip_prefix("/leer/")
-            .filter(|s| identifier(s))
-        else {
-            continue;
-        };
-        let time = integer(&e["create"]).unwrap_or(0);
-        let entry = chapters
-            .entry(key)
-            .or_insert((n.replace(',', "."), time, route.to_string()));
-        if time > entry.1 {
-            *entry = (n.replace(',', "."), time, route.to_string());
+        let created = integer(&e["create"]).unwrap_or(0);
+        let candidates = std::iter::once(e).chain(e["versions"].as_array().into_iter().flatten());
+        if let Some((time, route)) = candidates
+            .filter_map(|candidate| {
+                let route = reader_route(base, candidate["link"].as_str()?)?;
+                Some((integer(&candidate["create"]).unwrap_or(created), route))
+            })
+            .max_by_key(|(time, _)| *time)
+        {
+            let entry = chapters
+                .entry(key)
+                .or_insert_with(|| (n.replace(',', "."), time, route.clone()));
+            if time > entry.1 {
+                *entry = (n.replace(',', "."), time, route);
+            }
         }
         if chapters.len() > 20000 {
             return Err(invalid());
         }
     }
     Ok(chapters)
+}
+
+fn reader_route(base: &Url, link: &str) -> Option<String> {
+    let url = base.join(link).ok()?;
+    let official = |url: &Url| {
+        url.scheme() == "https"
+            && url.port().is_none()
+            && matches!(url.host_str(), Some("manhwaweb.com" | "www.manhwaweb.com"))
+    };
+    if url.origin() != base.origin() && !(official(base) && official(&url)) {
+        return None;
+    }
+    url.path()
+        .trim_end_matches('/')
+        .strip_prefix("/leer/")
+        .filter(|route| identifier(route))
+        .map(str::to_owned)
+}
+
+fn chapter_images(response: &Value) -> Result<Vec<String>> {
+    let data = response
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(response);
+    let pages = rows(data.get("img").unwrap_or(&data["chapter"]["img"]))?;
+    if pages.is_empty() || pages.len() > 2000 {
+        return Err(invalid());
+    }
+    pages
+        .iter()
+        .map(|page| {
+            page.as_str()
+                .and_then(|url| Url::parse(url).ok())
+                .filter(|url| url.scheme() == "https" && umd_core::public_url::web_url(url))
+                .map(String::from)
+                .ok_or_else(invalid)
+        })
+        .collect()
 }
 
 impl Provider {
@@ -245,13 +277,17 @@ impl Provider {
             let mut choices = Vec::new();
             for m in ASSIGN.captures_iter(&js) {
                 let var = &m[1];
-                if ["manhwa/library", "manhwa/see", "chapters/see"]
-                    .iter()
-                    .any(|endpoint| {
-                        js.contains(&format!("\u{24}{{{var}}}/{endpoint}"))
-                            || js.contains(&format!("{var}+\"/{endpoint}"))
-                    })
-                {
+                if [
+                    "manhwa/library",
+                    "manhwa/see",
+                    "chapters/see_new",
+                    "chapters/see",
+                ]
+                .iter()
+                .any(|endpoint| {
+                    js.contains(&format!("\u{24}{{{var}}}/{endpoint}"))
+                        || js.contains(&format!("{var}+\"/{endpoint}"))
+                }) {
                     choices.push((200, m[2].to_string()))
                 }
             }
@@ -397,20 +433,18 @@ impl Provider {
         let (_, _, route) = chapter_routes(&self.base, &v)?
             .remove(&target)
             .ok_or_else(invalid)?;
-        let v = self.manhwa_api(&format!("chapters/see/{route}")).await?;
-        let pages = rows(&v.get("data").unwrap_or(&v)["chapter"]["img"])?;
-        if pages.is_empty() || pages.len() > 2000 {
-            return Err(invalid());
+        match self
+            .manhwa_api(&format!("chapters/see_new/{route}"))
+            .await
+            .and_then(|v| chapter_images(&v))
+        {
+            Err(error)
+                if matches!(error.kind, "not_found" | "parse_or_storage_error")
+                    || error.status == Some(405) =>
+            {
+                chapter_images(&self.manhwa_api(&format!("chapters/see/{route}")).await?)
+            }
+            result => result,
         }
-        pages
-            .iter()
-            .map(|p| {
-                p.as_str()
-                    .and_then(|s| Url::parse(s).ok())
-                    .filter(|u| u.scheme() == "https" && umd_core::public_url::web_url(u))
-                    .map(String::from)
-                    .ok_or_else(invalid)
-            })
-            .collect()
     }
 }

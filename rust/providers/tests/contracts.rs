@@ -6,8 +6,8 @@ use axum::{
 };
 use reqwest::Url;
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
-use umd_providers::{browser_http, Manga, Provider, Site};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use umd_providers::{browser_http, Entry, ExternalPage, Manga, Provider, Site};
 async fn source(site: &str, router: Router) -> Provider {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -21,6 +21,51 @@ async fn source(site: &str, router: Router) -> Provider {
         .build()
         .unwrap();
     Provider::new(Site::parse(site).unwrap(), base, client, Duration::ZERO)
+}
+
+#[tokio::test]
+async fn manhwaweb_lists_version_only_chapters_and_reads_both_api_formats() {
+    let base = Url::parse("https://manhwaweb.com/").unwrap();
+    let mut provider = Provider::new(Site::Manhwa, base, reqwest::Client::new(), Duration::ZERO);
+    provider.set_external_fetcher(Arc::new(|request| Box::pin(async move {
+        let (status, bytes) = match request.url.path() {
+            "/" => (200, br#"<script src="/assets/index-test.js"></script>"#.to_vec()),
+            "/assets/index-test.js" => (200, br#"const api="https://manhwaweb.com";fetch(`${api}/chapters/see_new/${slug}`);"#.to_vec()),
+            "/manhwa/see/obra" => (200, json!({
+                "name_esp":"Obra", "_tipo":"Manhwa", "chapters":[
+                    {"chapter":1,"link":"/leer/legacy","create":1},
+                    {"chapter":2,"link":"","versions":[
+                        {"link":"/leer/old-edition","create":2},
+                        {"link":"https://www.manhwaweb.com/leer/current","create":3},
+                        {"link":"https://other.example/leer/unrelated","create":4}
+                    ]}
+                ]
+            }).to_string().into_bytes()),
+            "/chapters/see_new/legacy" => (404, Vec::new()),
+            "/chapters/see/legacy" => (200, br#"{"chapter":{"img":["https://images.example/legacy.jpg"]}}"#.to_vec()),
+            "/chapters/see_new/current" => (200, br#"{"img":["https://images.example/1.jpg","https://images.example/2.jpg"]}"#.to_vec()),
+            unexpected => panic!("Unexpected ManhwaWeb request {unexpected}"),
+        };
+        Ok(ExternalPage { bytes, final_url:request.url, status, retry_after:None })
+    })));
+    let entry = Entry {
+        external_id: "obra".into(),
+        preview: json!({"name":"Obra"}),
+    };
+    let title = provider.detail(&entry).await.unwrap();
+    assert_eq!(title.metadata["units"][0]["displayNumber"], "1");
+    assert_eq!(title.metadata["units"][1]["displayNumber"], "2");
+    assert_eq!(
+        provider.manhwa_images("obra", "2").await.unwrap(),
+        [
+            "https://images.example/1.jpg",
+            "https://images.example/2.jpg"
+        ]
+    );
+    assert_eq!(
+        provider.manhwa_images("obra", "1").await.unwrap(),
+        ["https://images.example/legacy.jpg"]
+    );
 }
 
 #[tokio::test]
