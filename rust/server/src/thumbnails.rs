@@ -4,32 +4,39 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use image::{codecs::jpeg::JpegEncoder, ImageReader, Limits};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    io::{self, Cursor},
+    io,
     path::Path as FsPath,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use umd_core::{
-    public_url::public_ip, CatalogThumbnailUrls, CATALOG_THUMBNAIL_PREFIX,
-    MAX_PORTABLE_THUMBNAIL_BYTES, PORTABLE_THUMBNAIL_DIMENSIONS,
+    prepare_thumbnail, public_url::public_ip, thumbnail_content_type, CatalogThumbnailUrls,
+    CATALOG_THUMBNAIL_PREFIX, KEEP_ORIGINAL_BELOW_BYTES, MAX_THUMBNAIL_SOURCE_BYTES,
 };
 use url::Url;
 use uuid::Uuid;
 
-const MAX_SOURCE_BYTES: usize = 6 << 20;
+const CACHE_THUMBNAIL_DIMENSIONS: (u32, u32) = (360, 540);
+const MAX_EXPORTED_THUMBNAIL_BYTES: usize = KEEP_ORIGINAL_BELOW_BYTES - 1;
 pub(crate) const MAX_REQUESTS: usize = 96;
 const FRESH_SECONDS: i64 = 7 * 24 * 3600;
 const RETRY_DELAY: Duration = Duration::from_secs(300);
 const STRIPES: usize = 64;
 type CacheResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn thumbnail_referer(source: &Url) -> String {
+    umd_providers::browser_http::manhwa_image_referer(source)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}/", source.origin().ascii_serialization()))
+}
 
 #[derive(Clone)]
 pub struct ThumbnailCache(Arc<Inner>);
@@ -81,7 +88,9 @@ impl Thumbnail {
         let mut response = if unchanged {
             StatusCode::NOT_MODIFIED.into_response()
         } else {
-            ([(header::CONTENT_TYPE, "image/jpeg")], self.bytes).into_response()
+            let content_type =
+                thumbnail_content_type(&self.bytes).unwrap_or("application/octet-stream");
+            ([(header::CONTENT_TYPE, content_type)], self.bytes).into_response()
         };
         let response_headers = response.headers_mut();
         response_headers.insert(header::ETAG, tag.parse().unwrap());
@@ -193,24 +202,17 @@ impl ThumbnailCache {
                     continue;
                 }
                 let Some(encoded) = image.as_str().filter(|value| {
-                    value.len() <= MAX_PORTABLE_THUMBNAIL_BYTES.div_ceil(3) * 4
+                    value.len() <= MAX_EXPORTED_THUMBNAIL_BYTES.div_ceil(3) * 4
                 }) else {
                     continue;
                 };
                 let Ok(bytes) = STANDARD.decode(encoded) else { continue; };
-                if bytes.len() > MAX_PORTABLE_THUMBNAIL_BYTES
-                    || !bytes.starts_with(&[0xff, 0xd8, 0xff])
+                if bytes.len() > MAX_EXPORTED_THUMBNAIL_BYTES
+                    || prepare_thumbnail(&bytes, CACHE_THUMBNAIL_DIMENSIONS).is_none()
                 {
                     continue;
                 }
-                let reader = ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Jpeg);
-                let Ok((width, height)) = reader.into_dimensions() else { continue; };
-                let (max_width, max_height) = PORTABLE_THUMBNAIL_DIMENSIONS;
-                if !(1..=max_width).contains(&width) || !(1..=max_height).contains(&height) {
-                    continue;
-                }
-                let Ok(jpeg) = encode_thumbnail(&bytes) else { continue; };
-                count += insert.execute(params![key, jpeg, stored_at])?;
+                count += insert.execute(params![key, bytes, stored_at])?;
             }
         }
         tx.commit()?;
@@ -241,7 +243,7 @@ impl ThumbnailCache {
 
     async fn refresh(&self, key: &str, source: Url) -> CacheResult<Thumbnail> {
         let download = self.0.downloads.clone().acquire_owned().await?;
-        let referer = format!("{}/", source.origin().ascii_serialization());
+        let referer = thumbnail_referer(&source);
         let mut response = self
             .0
             .client
@@ -253,13 +255,13 @@ impl ThumbnailCache {
             .error_for_status()?;
         if response
             .content_length()
-            .is_some_and(|n| n > MAX_SOURCE_BYTES as u64)
+            .is_some_and(|n| n > MAX_THUMBNAIL_SOURCE_BYTES as u64)
         {
             return Err("Thumbnail source too large".into());
         }
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if data.len() + chunk.len() > MAX_SOURCE_BYTES {
+            if data.len() + chunk.len() > MAX_THUMBNAIL_SOURCE_BYTES {
                 return Err("Thumbnail source too large".into());
             }
             data.extend_from_slice(&chunk);
@@ -268,7 +270,12 @@ impl ThumbnailCache {
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || {
             let _download = download;
-            let bytes = encode_thumbnail(&data)?;
+            let bytes = match prepare_thumbnail(&data, CACHE_THUMBNAIL_DIMENSIONS)
+                .ok_or("Invalid thumbnail or thumbnail exceeds limits")?
+            {
+                Cow::Borrowed(_) => data,
+                Cow::Owned(jpeg) => jpeg,
+            };
             let stored_at = chrono::Utc::now().timestamp();
             let mut db = inner.db.lock().map_err(|_| "Thumbnail cache unavailable")?;
             db.execute(
@@ -322,27 +329,6 @@ impl ThumbnailCache {
             }
         }
     }
-}
-
-fn encode_thumbnail(data: &[u8]) -> CacheResult<Vec<u8>> {
-    let reader = || ImageReader::new(Cursor::new(data)).with_guessed_format();
-    let (width, height) = reader()?.into_dimensions()?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 8_000_000 {
-        return Err("Thumbnail dimensions exceed limit".into());
-    }
-    let mut decoder = reader()?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(width);
-    limits.max_image_height = Some(height);
-    limits.max_alloc = Some(32 << 20);
-    decoder.limits(limits);
-    let poster = decoder
-        .decode()?
-        .thumbnail(width.min(360), height.min(540))
-        .to_rgb8();
-    let mut bytes = Vec::new();
-    JpegEncoder::new_with_quality(&mut bytes, 80).encode_image(&poster)?;
-    Ok(bytes)
 }
 
 fn prune(db: &mut Connection, budget: u64, keep: &str) -> rusqlite::Result<()> {
@@ -434,6 +420,16 @@ mod tests {
     use tower::ServiceExt;
     use umd_core::{CatalogDocument, CatalogStore};
 
+    #[test]
+    fn manhwaweb_thumbnail_download_uses_provider_referer() {
+        for host in ["img1mw.xyz", "img2mw.xyz"] {
+            let url = Url::parse(&format!("https://{host}/manhwas/title/cover.webp")).unwrap();
+            assert_eq!(thumbnail_referer(&url), "https://manhwaweb.com/");
+        }
+        let other = Url::parse("https://img1mw.xyz.example.org/poster.jpg").unwrap();
+        assert_eq!(thumbnail_referer(&other), "https://img1mw.xyz.example.org/");
+    }
+
     #[tokio::test]
     async fn listings_and_details_use_persistent_public_thumbnails() {
         let dir = tempfile::tempdir().unwrap();
@@ -454,13 +450,11 @@ mod tests {
         );
         let key = CatalogThumbnailUrls::key(&Url::parse(source).unwrap());
         let path = format!("{CATALOG_THUMBNAIL_PREFIX}{id}/{key}.jpg");
-        let mut raster = Cursor::new(Vec::new());
+        let mut raster = io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(800, 1200)
             .write_to(&mut raster, image::ImageFormat::Png)
             .unwrap();
-        let poster = encode_thumbnail(raster.get_ref()).unwrap();
-        assert_eq!(image::load_from_memory(&poster).unwrap().width(), 360);
-        assert_eq!(image::load_from_memory(&poster).unwrap().height(), 540);
+        let poster = raster.into_inner();
         let cache = ThumbnailCache::open(dir.path(), origin, 16 << 20).unwrap();
         cache
             .0
@@ -526,7 +520,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
         assert!(response.headers()[header::CACHE_CONTROL]
             .to_str()
             .unwrap()

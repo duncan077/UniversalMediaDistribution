@@ -9,8 +9,6 @@ use uuid::Uuid;
 
 pub const CATALOG_THUMBNAIL_PREFIX: &str = "/api/v1/catalog/thumbnails/";
 pub const CATALOG_THUMBNAIL_IMAGES: &str = "thumbnailImages";
-pub const MAX_PORTABLE_THUMBNAIL_BYTES: usize = 8 << 10;
-pub const PORTABLE_THUMBNAIL_DIMENSIONS: (u32, u32) = (192, 288);
 
 // These keys are present in libraries that saved a CDN URL before the provider
 // artwork was rejected. Such URLs can still be served by browser or CDN cache.

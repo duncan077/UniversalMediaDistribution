@@ -17,7 +17,7 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
 };
-use umd_core::{capibara, CatalogItem, CatalogThumbnailUrls, MAX_DOCUMENT_BYTES};
+use umd_core::{capibara, CatalogItem, CatalogThumbnailUrls, MAX_DOCUMENT_BYTES, MAX_THUMBNAIL_SOURCE_BYTES};
 use umd_providers::{Entry, ExternalRequest, Failure, Provider, Site};
 use url::Url;
 use uuid::Uuid;
@@ -202,7 +202,7 @@ impl CrawlEngine {
                 method: "GET".into(),
                 headers: vec![("accept".into(), "image/webp,image/jpeg,image/png,image/gif".into())],
                 body: None,
-                limit: 2 << 20,
+                limit: MAX_THUMBNAIL_SOURCE_BYTES,
             },
             Duration::from_secs(7),
         ).await;

@@ -561,11 +561,13 @@ async fn imported_webview_catalog_serves_embedded_thumbnails_from_disk() {
     let source = "https://images.example.org/cover.webp";
     let key = CatalogThumbnailUrls::key(&CatalogThumbnailUrls::source(source).unwrap());
     let orphan = "0".repeat(64);
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
-        .encode_image(&image::RgbImage::from_pixel(8, 12, image::Rgb([41, 82, 105])))
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(400, 600)
+        .write_to(&mut image, image::ImageFormat::Png)
         .unwrap();
-    let encoded = STANDARD.encode(jpeg);
+    let mut image = image.into_inner();
+    image.resize(1_200_000, 0);
+    let encoded = STANDARD.encode(&image);
     let doc = json!({
         "format": umd_core::CATALOG_FORMAT, "version": 1,
         "items": [{"syncId": id, "name": "Serie WebView", "mediaType": "book", "subtype": "manga",
@@ -584,8 +586,8 @@ async fn imported_webview_catalog_serves_embedded_thumbnails_from_disk() {
             .body(Body::empty()).unwrap(),
     ).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
-    assert!(to_bytes(response.into_body(), 8192).await.unwrap().starts_with(&[0xff, 0xd8, 0xff]));
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(&to_bytes(response.into_body(), image.len()).await.unwrap()[..], image);
 }
 
 #[tokio::test]

@@ -349,6 +349,10 @@ impl WebViewRunner {
                     redirect:"follow",
                     signal:AbortSignal.timeout({timeout_ms})
                   }});
+                  if(Number(res.headers.get("content-length"))>{limit}){{
+                    if(res.body) await res.body.cancel();
+                    throw new Error("limit");
+                  }}
                   let bytes=new Uint8Array(0);
                   if(res.body && res.body.getReader){{
                     const reader=res.body.getReader();

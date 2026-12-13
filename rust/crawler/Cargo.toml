@@ -1,6 +1,6 @@
 [package]
 name = "umd-crawler"
-version = "0.1.7"
+version = "0.1.8"
 edition.workspace = true
 rust-version.workspace = true
 description = "Cliente Tauri con WebViews visibles para extraer catálogo de UMD y exportar JSON para /admin"
@@ -12,7 +12,7 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-umd-core.workspace = true
+umd-core = { workspace = true, features = ["thumbnail-images"] }
 umd-webview-filter.workspace = true
 umd-providers = { path = "../providers" }
 tauri = { version = "2" }
@@ -26,8 +26,10 @@ uuid.workspace = true
 url = "2"
 base64 = "0.22"
 sha2 = "0.10"
-image = { version = "0.25.9", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "gzip", "brotli"] }
+
+[dev-dependencies]
+image = { version = "0.25.9", default-features = false, features = ["jpeg", "png"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"

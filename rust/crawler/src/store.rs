@@ -1,18 +1,16 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use image::{codecs::jpeg::JpegEncoder, ImageReader, Limits};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::HashSet,
-    io::Cursor,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use umd_core::{
-    CatalogDocument, CatalogStore, CatalogThumbnailUrls, CATALOG_THUMBNAIL_IMAGES,
-    MAX_DOCUMENT_BYTES, MAX_PORTABLE_THUMBNAIL_BYTES, PORTABLE_THUMBNAIL_DIMENSIONS,
+    prepare_thumbnail, CatalogDocument, CatalogStore, CatalogThumbnailUrls, CATALOG_THUMBNAIL_IMAGES,
+    KEEP_ORIGINAL_BELOW_BYTES, MAX_DOCUMENT_BYTES,
 };
 use umd_providers::Site;
 
@@ -219,13 +217,13 @@ impl LocalStore {
     }
 
     pub(crate) fn save_thumbnail(&self, key: &str, image: &[u8]) -> Result<(), String> {
-        let Some(image) = portable_thumbnail(image) else {
+        let Some(image) = prepare_thumbnail(image, (192, 288)) else {
             return Ok(());
         };
         self.db()?
             .execute(
                 "INSERT OR IGNORE INTO thumbnail_images(key,image) VALUES(?1,?2)",
-                params![key, image],
+                params![key, image.as_ref()],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -257,10 +255,16 @@ impl LocalStore {
         let mut images = Map::new();
         if budget > 80 {
             let db = self.db()?;
-            let mut lookup = db.prepare_cached("SELECT image FROM thumbnail_images WHERE key=?1")
+            let mut lookup = db.prepare_cached("SELECT image FROM thumbnail_images WHERE key=?1 AND length(image)<=?2")
                 .map_err(|e| e.to_string())?;
             let mut seen = HashSet::new();
             for item in &document.items {
+                // Four base64 bytes per three original bytes, plus the hash key and JSON formatting.
+                let max_image_bytes = (budget.saturating_sub(80) / 4 * 3)
+                    .min(KEEP_ORIGINAL_BELOW_BYTES - 1) as i64;
+                if max_image_bytes == 0 {
+                    break;
+                }
                 let Some(source) = item.metadata.get("thumbnailRef")
                     .and_then(Value::as_str)
                     .and_then(CatalogThumbnailUrls::source)
@@ -272,18 +276,14 @@ impl LocalStore {
                     continue;
                 }
                 let image: Option<Vec<u8>> = lookup
-                    .query_row([&key], |row| row.get(0))
+                    .query_row(params![key, max_image_bytes], |row| row.get(0))
                     .optional()
                     .map_err(|e| e.to_string())?;
                 let Some(image) = image else {
                     continue;
                 };
-                // Each entry also uses up to 80 bytes for its hash key and JSON formatting.
                 let encoded = STANDARD.encode(image);
-                let Some(remaining) = budget.checked_sub(encoded.len() + 80) else {
-                    continue;
-                };
-                budget = remaining;
+                budget -= encoded.len() + 80;
                 images.insert(key, Value::String(encoded));
             }
         }
@@ -694,32 +694,6 @@ fn migrate_framex_titles(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()>
     Ok(())
 }
 
-fn portable_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
-    let reader = || ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok();
-    let (width, height) = reader()?.into_dimensions().ok()?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 8_000_000 {
-        return None;
-    }
-    let mut decoder = reader()?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(width);
-    limits.max_image_height = Some(height);
-    limits.max_alloc = Some(32 << 20);
-    decoder.limits(limits);
-    let raster = decoder.decode().ok()?;
-    let (max_width, max_height) = PORTABLE_THUMBNAIL_DIMENSIONS;
-    for (width, height, quality) in [(max_width, max_height, 65), (144, 216, 54), (96, 144, 50)] {
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, quality)
-            .encode_image(&raster.thumbnail(width, height).to_rgb8())
-            .ok()?;
-        if jpeg.len() <= MAX_PORTABLE_THUMBNAIL_BYTES {
-            return Some(jpeg);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,10 +841,13 @@ mod tests {
         let store = LocalStore::open(&dir).unwrap();
         let cover = "https://images.example.org/naruto.webp";
         let cover_key = CatalogThumbnailUrls::key(&CatalogThumbnailUrls::source(cover).unwrap());
-        let raster = image::RgbImage::from_pixel(400, 600, image::Rgb([192, 128, 64]));
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&raster).unwrap();
-        store.save_thumbnail(&cover_key, &jpeg).unwrap();
+        let mut source = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(400, 600)
+            .write_to(&mut source, image::ImageFormat::Png)
+            .unwrap();
+        let mut source = source.into_inner();
+        source.resize(1_200_000, 0);
+        store.save_thumbnail(&cover_key, &source).unwrap();
 
         let item = CatalogItem {
             sync_id: None,
@@ -908,9 +885,7 @@ mod tests {
         assert_eq!(parsed.items[0].metadata["onlineProviders"]["jkanime"], "naruto");
         assert_eq!(parsed.items[0].metadata["thumbnailRef"], cover);
         let embedded = parsed.extra[CATALOG_THUMBNAIL_IMAGES][&cover_key].as_str().unwrap();
-        let jpeg = STANDARD.decode(embedded).unwrap();
-        assert!(jpeg.len() <= MAX_PORTABLE_THUMBNAIL_BYTES);
-        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), 192);
+        assert_eq!(STANDARD.decode(embedded).unwrap(), source);
         assert_eq!(parsed.source_label.as_deref(), Some("UMD WebView Crawler"));
 
         let _ = std::fs::remove_dir_all(&dir);

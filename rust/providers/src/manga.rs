@@ -301,6 +301,57 @@ impl Manga {
     }
 }
 
+fn manga_detail_cover(site: Manga, base: &Url, doc: &Document, preview: &Value) -> Option<String> {
+    let listing_cover = artwork_url(base, preview["thumbnailRef"].as_str());
+    if site == Manga::Zona {
+        let is_thumbnail = |raw: &str| {
+            Url::parse(raw).is_ok_and(|url| {
+                url.origin() == base.origin() && url.path().starts_with("/tc/")
+            })
+        };
+        if listing_cover.as_deref().is_some_and(is_thumbnail) {
+            return listing_cover;
+        }
+        if let Some(cover) =
+            image_artwork(base, doc, ".book-thumbnail img").filter(|url| is_thumbnail(url))
+        {
+            return Some(cover);
+        }
+    }
+    let og_image = doc.select("meta[property='og:image']").attr("content");
+    artwork_url(base, og_image.as_deref())
+        .or_else(|| {
+            image_artwork(
+                base,
+                doc,
+                ".book-thumbnail img,.thumb img,article.lc-panel img,.cover img,.poster img",
+            )
+        })
+        .or(listing_cover)
+}
+
+#[test]
+fn zona_detail_prefers_a_small_cover_over_the_original() {
+    let base = Url::parse("https://zonatmo.org/").unwrap();
+    let detail = Document::from(concat!(
+        "<meta property='og:image' content='https://storage2.zonatmo.org/covers/full.webp'>",
+        "<div class='book-thumbnail'><img data-src='/tc/42-detail.webp?r=2'></div>",
+    ));
+    let listing = json!({"thumbnailRef": "/tc/42-list.webp?r=2"});
+    assert_eq!(
+        manga_detail_cover(Manga::Zona, &base, &detail, &listing).as_deref(),
+        Some("https://zonatmo.org/tc/42-list.webp?r=2")
+    );
+    assert_eq!(
+        manga_detail_cover(Manga::Zona, &base, &detail, &Value::Null).as_deref(),
+        Some("https://zonatmo.org/tc/42-detail.webp?r=2")
+    );
+    assert_eq!(
+        manga_detail_cover(Manga::Leer, &base, &detail, &listing).as_deref(),
+        Some("https://storage2.zonatmo.org/covers/full.webp")
+    );
+}
+
 fn find_leer_reader_scripts(base: &Url, doc: &Document) -> Vec<Url> {
     let mut preferred = Vec::new();
     let mut fallback = Vec::new();
@@ -967,10 +1018,7 @@ impl Provider {
             ".manga-collapse,#sinopsis p,#manga-synopsis,.element-description,.entry-content",
         );
         let status = content(&doc, ".book-status,a[href*='status=']");
-        let og_image = doc.select("meta[property='og:image']").attr("content");
-        let thumb = artwork_url(&self.base, og_image.as_deref())
-            .or_else(|| image_artwork(&self.base, &doc, ".book-thumbnail img,.thumb img,article.lc-panel img,.cover img,.poster img"))
-            .or_else(|| artwork_url(&self.base, e.preview["thumbnailRef"].as_str()));
+        let thumb = manga_detail_cover(site, &self.base, &doc, &e.preview);
         let genre_links = "a[href*='genre='],a[href*='genre/'],a[href*='genero/'],.mgen a,.genres a,a[href*='genders']";
         let title_panel = doc.select("article.lc-panel").first();
         let genre_links = if site == Manga::Leer && !title_panel.is_empty() {

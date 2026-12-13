@@ -1,5 +1,6 @@
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE};
 use reqwest::{Client, ClientBuilder};
+use url::Url;
 
 pub const PAGE_ACCEPT: &str = concat!(
     "text/html,application/xhtml+xml,application/xml;q=0.9,",
@@ -21,4 +22,12 @@ pub fn client_builder() -> ClientBuilder {
     Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(headers)
+}
+
+/// The two ManhwaWeb image servers expect the reading site's origin.
+pub fn manhwa_image_referer(url: &Url) -> Option<&'static str> {
+    match url.host_str()? {
+        "img1mw.xyz" | "img2mw.xyz" => Some("https://manhwaweb.com/"),
+        _ => None,
+    }
 }

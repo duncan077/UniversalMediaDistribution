@@ -15,6 +15,8 @@ mod reconcile;
 mod reconcile_catalog;
 mod recent_activity;
 mod store;
+#[cfg(feature = "thumbnail-images")]
+mod thumbnail_images;
 mod thumbnails;
 pub mod torrent_sources;
 mod user_state;
@@ -26,9 +28,12 @@ pub use catalog::*;
 pub use delta::*;
 pub use profiles::*;
 pub use store::*;
+#[cfg(feature = "thumbnail-images")]
+pub use thumbnail_images::{
+    prepare_thumbnail, thumbnail_content_type, KEEP_ORIGINAL_BELOW_BYTES, MAX_THUMBNAIL_SOURCE_BYTES,
+};
 pub use thumbnails::{
     is_provider_artwork_placeholder, CatalogThumbnailUrls, CATALOG_THUMBNAIL_IMAGES, CATALOG_THUMBNAIL_PREFIX,
-    MAX_PORTABLE_THUMBNAIL_BYTES, PORTABLE_THUMBNAIL_DIMENSIONS,
 };
 pub use user_state::*;
 
