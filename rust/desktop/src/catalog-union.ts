@@ -16,6 +16,7 @@ function cachedCoverOrigin(value: unknown): string | undefined {
 
 function complement(local: CatalogItem, remote: CatalogItem): CatalogItem {
   const additions: Partial<CatalogItem> = {};
+  if (!local.latestUnit && remote.latestUnit) additions.latestUnit = remote.latestUnit;
   for (const field of ["description", "thumbnailRef", "backdropRef", "releaseYear", "releaseDate", "publicationStatus"] as const) {
     const value = remote[field];
     const current = local[field];
@@ -74,9 +75,16 @@ export function recentCatalog(
   const add = (title: CatalogTitle | undefined, from: CatalogItem | undefined) => {
     if (!title) return;
     const id = title.item.syncId;
-    const previous = ordered.get(id)?.activity ?? 0;
+    const previous = ordered.get(id);
     const activity = Date.parse(from?.recentActivityAt ?? "") || 0;
-    ordered.set(id, {title, activity: Math.max(previous, activity)});
+    if (previous && activity <= previous.activity) {
+      if (!previous.title.item.latestUnit && from?.latestUnit) {
+        previous.title = {...previous.title, item: {...previous.title.item, latestUnit: from.latestUnit}};
+      }
+      return;
+    }
+    const latestUnit = from?.latestUnit ?? previous?.title.item.latestUnit ?? title.item.latestUnit;
+    ordered.set(id, {title: {...title, item: {...title.item, latestUnit, recentActivityAt: from?.recentActivityAt ?? null}}, activity});
   };
   for (let index = 0; index < Math.max(local.length, online.length); index++) {
     add(byRemoteId.get(online[index]?.syncId), online[index]);

@@ -64,11 +64,15 @@ test("catalog union refreshes server artwork and preserves a cover chosen locall
 test("recent additions sort both catalogs by their latest activity and keep the newest matching date", () => {
   const title = (syncId, date) => ({syncId, name:syncId, mediaType:"book", subtype:"manga", recentActivityAt:date});
   const local = title("local", "2026-12-04T12:00:00Z");
-  const shared = title("saved", "2026-12-01T12:00:00Z");
-  const remote = [title("remote-copy", "2026-12-05T12:00:00Z"), title("remote", "2026-12-02T12:00:00Z")];
+  const shared = {...title("saved", "2026-12-01T12:00:00Z"), latestUnit:{kind:"chapter", number:"10"}};
+  const updated = {...title("remote-copy", "2026-12-05T12:00:00Z"), latestUnit:{kind:"chapter", number:"2"}};
+  const remote = [updated, title("remote", "2026-12-02T12:00:00Z")];
   const recent = recentCatalog([local, shared, title("legacy", null)], remote, {"remote-copy":shared});
   assert.deepEqual([...recent.keys()], ["saved", "local", "remote", "legacy"]);
   assert.equal(recent.get("saved").remoteId, "remote-copy");
+  assert.equal(recent.get("saved").item.latestUnit.number, "2");
+  const reversed = recentCatalog([{...shared, recentActivityAt:"2026-12-06T12:00:00Z"}], remote, {"remote-copy":shared});
+  assert.equal(reversed.get("saved").item.latestUnit.number, "10");
 });
 
 test("wheel momentum reaches the reader edge without turning the page", () => {

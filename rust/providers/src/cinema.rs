@@ -19,7 +19,7 @@ impl Cinema {
             Self::TioPlus => "https://tioplus.app/",
             Self::Pelisflix => "https://pelisflixhd.love/",
             Self::Poseidon => "https://www.poseidonhd2.co/",
-            Self::Seriesflix => "https://seriesflixhd.cfd/",
+            Self::Seriesflix => "https://seriesflixhd.homes/",
         }
     }
     fn directory(self, section: &str, page: u32) -> String {
@@ -38,6 +38,14 @@ impl Cinema {
             _ => format!("{path}/page/{page}"),
         }
     }
+}
+
+pub(super) fn is_seriesflix_host(host: &str) -> bool {
+    matches!(
+        host,
+        "seriesflixhd.homes" | "seriesflixhd.digital" | "seriesflixhd.cfd"
+            | "seriesflixhd.boats" | "seriesflixhd.pw"
+    )
 }
 
 static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(19|20)[0-9]{2}\b").unwrap());
@@ -74,12 +82,9 @@ pub(super) fn links(root: &Url, doc: &Document) -> Vec<Link> {
         .iter()
         .filter_map(|a| {
             let mut url = root.join(a.attr("href")?.as_ref()).ok()?;
-            // The current directory still emits absolute links on its former domains.
-            if root.host_str() == Some("seriesflixhd.cfd")
-                && matches!(
-                    url.host_str(),
-                    Some("seriesflixhd.boats" | "seriesflixhd.pw")
-                )
+            // SeriesFlix mixes links from its current and former domains within a page.
+            if root.host_str().is_some_and(is_seriesflix_host)
+                && url.host_str().is_some_and(is_seriesflix_host)
                 && url.scheme() == "https"
                 && url.port().is_none()
                 && url.username().is_empty()
@@ -591,8 +596,7 @@ impl Provider {
         if target.is_empty() {
             return Err(invalid());
         }
-        let mut url = self.base.join(route).map_err(|_| invalid())?;
-        let mut html = self.html(route).await?;
+        let (mut html, mut url) = self.html_with_url(route).await?;
         if sub == "series" {
             let s = season.ok_or_else(invalid)?;
             let mut list = self.cinema_seasons(site, route, &html, Some(s)).await?;
@@ -601,8 +605,7 @@ impl Provider {
                 .and_then(|e| e.routes.remove(&target))
                 .filter(|r| !r.is_empty())
                 .ok_or_else(invalid)?;
-            url = self.base.join(&path).map_err(|_| invalid())?;
-            html = self.html(&path).await?;
+            (html, url) = self.html_with_url(&path).await?;
         } else if season.is_some() || target != "1" {
             return Err(invalid());
         }
@@ -923,11 +926,15 @@ mod directory_tests {
     #[test]
     fn legacy_directory_links_keep_their_canonical_title_ids() {
         let page = Document::from(
-            r#"<a href="https://seriesflixhd.boats/serie/test/">Serie</a><a href="https://unrelated.example/serie/test/">Other</a>"#,
+            r#"<a href="https://seriesflixhd.boats/serie/test/">Serie</a>
+               <a href="https://seriesflixhd.digital/serie/otra/">Otra</a>
+               <a href="https://seriesflixhd.digital.example/serie/test/">Other</a>"#,
         );
         let rows = links(&Url::parse(Cinema::Seriesflix.base()).unwrap(), &page);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].url.as_str(), "https://seriesflixhd.cfd/serie/test/");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].url.as_str(), "https://seriesflixhd.homes/serie/test/");
+        assert_eq!(rows[1].url.as_str(), "https://seriesflixhd.homes/serie/otra/");
+        assert_eq!(cards(&rows, Cinema::Seriesflix)[0].external_id, "serie/test/");
         let page = Document::from(r#"<a href="/index%2ephp/pelicula/test">Film</a>"#);
         let rows = links(&Url::parse(Cinema::TioPlus.base()).unwrap(), &page);
         assert_eq!(

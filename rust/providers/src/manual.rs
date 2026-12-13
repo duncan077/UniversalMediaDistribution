@@ -45,19 +45,16 @@ impl Site {
             "manhwaweb.com" => Some(Self::Manhwa),
             "olympusxyz.com" => Some(Self::Olympus),
             "animetmo.com" => Some(Self::AnimeTmo),
-            "framextv.xyz" | "framextv.tech" | "framextv.cc" | "api.framextv.tech"
-            | "api.framextv.xyz" | "api.framextv.cc" => Some(Self::Framex),
             "pelisplus.autos" => Some(Self::Cinema(Cinema::PelisPlus)),
             "tioplus.app" | "pelisplus.to" => Some(Self::Cinema(Cinema::TioPlus)),
             "pelisflixhd.love" => Some(Self::Cinema(Cinema::Pelisflix)),
             "poseidonhd2.co" => Some(Self::Cinema(Cinema::Poseidon)),
-            "seriesflixhd.cfd" | "seriesflixhd.boats" | "seriesflixhd.pw" => {
-                Some(Self::Cinema(Cinema::Seriesflix))
-            }
             "animeav1.com" => Some(Self::AnimeAv1),
             "leercapitulo.co" => Some(Self::Manga(Manga::Leer)),
             "zonatmo.org" | "zonatmo.com" => Some(Self::Manga(Manga::Zona)),
             "uchuujinmangas.com" => Some(Self::Manga(Manga::Uchuujin)),
+            _ if framex::is_framex_website_host(bare) || framex::is_framex_api_host(bare) => Some(Self::Framex),
+            _ if cinema::is_seriesflix_host(bare) => Some(Self::Cinema(Cinema::Seriesflix)),
             _ => None,
         }
     }

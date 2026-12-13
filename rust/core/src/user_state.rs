@@ -1389,7 +1389,11 @@ impl CatalogStore {
                 seen.insert(id.clone());
             }
             let later = seen.contains(&id) && !matched;
-            result.insert(id, json!({"kind":kind,"number":number,"later":later}));
+            let mut badge = json!({"kind":kind,"number":number,"later":later});
+            if let Some(season) = season {
+                badge["season"] = json!(season);
+            }
+            result.insert(id, badge);
         }
         if only_updates {
             result.retain(|_, row| row["later"] == true);

@@ -17,9 +17,11 @@ export function continuousReader(
   onPage: (page: number, completed: boolean) => void,
   onEvict?: (page: number) => void,
   keepPerSide = 3,
+  seamless = false,
 ) {
   const list = document.createElement("div");
   list.className = "continuous-pages";
+  list.classList.toggle("continuous-images", seamless);
   const pages = Array.from({length: count}, (_, index) => {
     const page = document.createElement("section");
     page.dataset.page = String(index + 1);
@@ -41,7 +43,7 @@ export function continuousReader(
     retained.get(num)?.abort();
     retained.delete(num);
     const page = pages[num - 1];
-    page.style.minHeight = Math.max(60, page.offsetHeight) + "px";
+    page.style.minHeight = Math.max(seamless ? 1 : 60, page.getBoundingClientRect().height) + "px";
     onEvict?.(num);
     releasePageDom(page);
   }
@@ -66,7 +68,7 @@ export function continuousReader(
       page.append(content);
       void draw(num, content, controller.signal).then(() => {
         if (!controller.signal.aborted) {
-          page.style.minHeight = Math.max(60, content.offsetHeight) + "px";
+          page.style.minHeight = seamless ? "" : Math.max(60, content.offsetHeight) + "px";
           if (num === count) { lastReady = true; scroll(); }
         }
       }).catch(e => {

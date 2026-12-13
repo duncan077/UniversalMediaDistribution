@@ -140,7 +140,7 @@ pub(super) fn vidara_primary(url: &Url) -> bool {
 }
 
 fn vidara_mirror_player(url: &Url) -> bool {
-    vidara_embed(url, "sufgbva.com")
+    vidara_embed(url, "pioqthn.com") || vidara_embed(url, "sufgbva.com")
 }
 
 pub(super) fn vidara_mirror_target(page: &Url, next: &Url) -> bool {

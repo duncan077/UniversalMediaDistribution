@@ -1,15 +1,47 @@
 use crate::{CatalogItem, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{cmp::Ordering, collections::HashSet};
 
 pub(crate) fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS rust_catalog_recent_activity(id TEXT PRIMARY KEY, activity_at TEXT NOT NULL);
+        "CREATE TABLE IF NOT EXISTS rust_catalog_recent_activity(id TEXT PRIMARY KEY, activity_at TEXT NOT NULL, unit TEXT);
          CREATE INDEX IF NOT EXISTS rust_catalog_activity_time ON rust_catalog_recent_activity(activity_at);",
     )?;
+    if !db
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('rust_catalog_recent_activity') WHERE name='unit'",
+        )?
+        .exists([])?
+    {
+        db.execute_batch("ALTER TABLE rust_catalog_recent_activity ADD COLUMN unit TEXT")?;
+    }
     Ok(())
+}
+
+pub(crate) fn register(db: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    db.create_scalar_function(
+        "umd_latest_unit",
+        1,
+        FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let raw = ctx
+                .get_raw(0)
+                .as_str()
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+            let stored: StoredUnits = serde_json::from_str(raw).map_err(function_error)?;
+            newest(content(&stored.units, &stored.seasons))
+                .map(|unit| serde_json::to_string(&unit))
+                .transpose()
+                .map_err(function_error)
+        },
+    )
+}
+
+fn function_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::UserFunctionError(Box::new(error))
 }
 
 #[derive(Deserialize)]
@@ -18,6 +50,14 @@ struct StoredUnits {
     units: Value,
     #[serde(default)]
     seasons: Value,
+}
+
+#[derive(Eq, Hash, PartialEq, Serialize)]
+struct Unit {
+    kind: &'static str,
+    number: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    season: Option<String>,
 }
 
 fn number(value: &Value) -> Option<String> {
@@ -47,10 +87,7 @@ fn units_in(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
-fn content<'a>(
-    units: &'a Value,
-    seasons: &'a Value,
-) -> impl Iterator<Item = (Option<String>, &'static str, String)> + 'a {
+fn content<'a>(units: &'a Value, seasons: &'a Value) -> impl Iterator<Item = Unit> + 'a {
     units_in(units)
         .map(|unit| (None, unit))
         .chain(units_in(seasons).flat_map(|season| {
@@ -67,8 +104,43 @@ fn content<'a>(
                 "audio_chapter" | "audioChapter" => "audio_chapter",
                 _ => return None,
             };
-            Some((season, kind, number(&unit["displayNumber"])?))
+            Some(Unit {
+                kind,
+                number: number(&unit["displayNumber"])?,
+                season,
+            })
         })
+}
+
+fn compare_number(a: &str, b: &str) -> Ordering {
+    let numeric = |value: &str| value.parse::<f64>().ok().filter(|n| n.is_finite());
+    match (numeric(a), numeric(b)) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        _ => a.cmp(b),
+    }
+}
+
+fn newest(units: impl Iterator<Item = Unit>) -> Option<Unit> {
+    units.max_by(|a, b| {
+        compare_number(
+            a.season.as_deref().unwrap_or("-1"),
+            b.season.as_deref().unwrap_or("-1"),
+        )
+        .then_with(|| compare_number(&a.number, &b.number))
+    })
+}
+
+fn item_units(item: &CatalogItem) -> impl Iterator<Item = Unit> + '_ {
+    content(
+        item.metadata.get("units").unwrap_or(&Value::Null),
+        item.metadata.get("seasons").unwrap_or(&Value::Null),
+    )
+}
+
+pub(crate) fn latest_unit(item: &CatalogItem) -> Result<Value> {
+    Ok(serde_json::to_value(newest(item_units(item)))?)
 }
 
 pub(crate) fn record(db: &Connection, id: &str, item: &CatalogItem, stamp: &str) -> Result<()> {
@@ -77,24 +149,25 @@ pub(crate) fn record(db: &Connection, id: &str, item: &CatalogItem, stamp: &str)
             "INSERT INTO rust_catalog_arrivals(id) VALUES(?1) ON CONFLICT(id) DO NOTHING",
         )?
         .execute([id])?;
-    if added != 0 || has_new_units(db, id, item)? {
+    let unit = if added != 0 {
+        newest(item_units(item))
+    } else {
+        newest_added_unit(db, id, item)?
+    };
+    if added != 0 || unit.is_some() {
         // A new rowid breaks ties during imports that share one timestamp.
         db.prepare_cached(
-            "INSERT OR REPLACE INTO rust_catalog_recent_activity(id,activity_at) VALUES(?1,?2)",
+            "INSERT OR REPLACE INTO rust_catalog_recent_activity(id,activity_at,unit) VALUES(?1,?2,?3)",
         )?
-        .execute(params![id, stamp])?;
+        .execute(params![id, stamp, unit.map(|unit| serde_json::to_string(&unit)).transpose()?])?;
     }
     Ok(())
 }
 
-fn has_new_units(db: &Connection, id: &str, item: &CatalogItem) -> Result<bool> {
-    let mut incoming = content(
-        item.metadata.get("units").unwrap_or(&Value::Null),
-        item.metadata.get("seasons").unwrap_or(&Value::Null),
-    )
-    .peekable();
+fn newest_added_unit(db: &Connection, id: &str, item: &CatalogItem) -> Result<Option<Unit>> {
+    let mut incoming = item_units(item).peekable();
     if incoming.peek().is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let previous = db
         .prepare_cached("SELECT payload FROM rust_catalog WHERE id=?1")?
@@ -111,8 +184,8 @@ fn has_new_units(db: &Connection, id: &str, item: &CatalogItem) -> Result<bool> 
         .optional()?
         .transpose()?;
     let Some(previous) = previous else {
-        return Ok(false);
+        return Ok(None);
     };
     let known: HashSet<_> = content(&previous.units, &previous.seasons).collect();
-    Ok(incoming.any(|unit| !known.contains(&unit)))
+    Ok(newest(incoming.filter(|unit| !known.contains(unit))))
 }

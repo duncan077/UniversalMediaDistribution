@@ -2629,7 +2629,7 @@ async function play(
       syncModeButtons();
       motion.enable(readingMode === "continuous");
       if (readingMode === "continuous") {
-        continuous = continuousReader(viewport, pages, page, draw, update, cancelPage, television ? 1 : 3);
+        continuous = continuousReader(viewport, pages, page, draw, update, cancelPage, television ? 1 : 3, kind === "images");
       } else {
         await render();
       }

@@ -177,12 +177,16 @@ fn poseidon_web_destination_rejects_arbitrary_urls_and_non_player_paths() {
 #[test]
 fn vidara_only_uses_the_known_mirror_for_the_same_video() {
     let page = Url::parse("https://vidara.to/e/example").unwrap();
+    let mirror = "https://pioqthn.com/e/example";
+    let markup = format!("<script>var MIRROR = '{mirror}';</script>");
+    assert_eq!(hosters::vidara_mirror(&page, &Document::from(markup)).unwrap().as_str(), mirror);
     for candidate in [
         "https://unrecognized.example/e/example",
         "https://127.0.0.1/e/example",
         "https://sufgbva.com/e/other",
         "https://sufgbva.com:8443/e/example",
         "http://sufgbva.com/e/example",
+        "https://pioqthn.com/e/other",
     ] {
         let html = format!("<script>var MIRROR = '{candidate}';</script>");
         assert!(hosters::vidara_mirror(&page, &Document::from(html.as_str())).is_none());
@@ -205,7 +209,7 @@ async fn poseidon_live_episode_opens_on_the_final_vidara_host() {
         .contains("vidara"));
     let wrapper = Url::parse(sources[0]["url"].as_str().unwrap()).unwrap();
     let address = provider_web_address(wrapper.clone()).await.unwrap();
-    assert_eq!(address.host_str(), Some("sufgbva.com"));
+    assert!(matches!(address.host_str(), Some("pioqthn.com" | "sufgbva.com")));
     let mut browser = Some(wrapper.clone());
     let referer = crate::providers::provider_referer("poseidon-hd2");
     let result = resolve_pages(wrapper, referer, &mut browser, load_page).await;
@@ -400,6 +404,7 @@ async fn a_streamtape_embed_filename_does_not_skip_extraction() {
 
 #[test]
 fn hosted_players_read_static_sources_without_running_scripts() {
+    assert!(hosters::known(&Url::parse("https://mdbekjwqa.pw/e/film").unwrap()));
     for (host, html, expected) in [
         (
             "mixdrop.to",
@@ -425,6 +430,24 @@ fn hosted_players_read_static_sources_without_running_scripts() {
         let base = Url::parse(&format!("https://{host}/e/film")).unwrap();
         assert_eq!(extract(&base, &Document::from(html)).unwrap().url, expected);
     }
+}
+
+#[test]
+fn tengu_uses_the_active_dplayer_playlist() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let player = Url::parse("https://jkanime.net/jkplayer/tengu?u=sample").unwrap();
+    let playlist = "https://tengu.playmudos.com/hls/example.m3u8?st=example";
+    let encoded = STANDARD.encode(playlist);
+    let html = format!(r#"
+        <script>
+          /* new DPlayer({{video: {{url: 'https://old.example/old.m3u8'}}}}); */
+          new DPlayer({{video: {{url: atob('{encoded}'), type: 'hls'}}}});
+        </script>
+    "#);
+    let stream = extract(&player, &Document::from(html)).unwrap();
+    assert!(stream.hls);
+    assert_eq!(stream.url, playlist);
 }
 
 #[test]

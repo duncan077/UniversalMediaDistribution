@@ -5,7 +5,7 @@ use crate::CommandResult;
 use dom_query::Document;
 use regex::Regex;
 use reqwest::{header, Client, Url};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     net::SocketAddr,
@@ -240,7 +240,7 @@ pub(crate) async fn bounded_text(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Stream {
     #[serde(skip_serializing_if = "Option::is_none")]
     referer: Option<String>,
@@ -250,7 +250,7 @@ pub struct Stream {
     tracks: Vec<Subtitle>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Subtitle {
     url: String,
     language: String,
@@ -910,6 +910,18 @@ pub async fn resolve_video(
     let url = Url::parse(address.trim()).map_err(|_| "Enlace de video inválido.")?;
     if web_fallback == Some(true) {
         if let Some(player) = umd_providers::canonical_framex_embed_url(&url) {
+            if player.query_pairs().any(|(key, _)| key == "server") {
+                let selected = timeout(Duration::from_secs(12), async {
+                    let _permit = REQUESTS.try_acquire().ok()?;
+                    let mut source = crate::providers::open("framextv").await.ok()?;
+                    let stream = source.framex_alternate_stream(&player).await.ok()??;
+                    serde_json::from_value(stream).ok()
+                })
+                .await;
+                if let Ok(Some(stream)) = selected {
+                    return Ok(VideoResolution::Direct(stream));
+                }
+            }
             return Ok(VideoResolution::Web {
                 provider_player: player.into(),
             });

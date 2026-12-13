@@ -1307,7 +1307,7 @@
   display: grid;
   justify-items: center;
 }
-.continuous-pages section + section {
+.continuous-pages:not(.continuous-images) > section + section {
   margin-top: 8px;
 }
 .reader-motion:not([hidden]) {

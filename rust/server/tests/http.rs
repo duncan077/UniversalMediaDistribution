@@ -55,6 +55,8 @@ async fn recent_returns_at_most_one_hundred_titles_with_the_latest_chapter_first
     assert_eq!(document.items[0].name, "Manga 1");
     assert_eq!(document.items[1].name, "Manga 105");
     assert!(document.items[0].metadata["recentActivityAt"].is_string());
+    assert_eq!(document.items[0].metadata["latestUnit"], json!({"kind":"chapter","number":"2"}));
+    assert_eq!(document.items[1].metadata["latestUnit"], json!({"kind":"chapter","number":"1"}));
     assert!(!document.items[0].metadata.contains_key("units"));
 }
 
@@ -85,6 +87,7 @@ async fn filtered_summary_preserves_id_and_full_detail() {
     assert_eq!(body["items"].as_array().unwrap().len(), 1);
     let row = &body["items"][0];
     assert_eq!(row["name"], "Serie");
+    assert_eq!(row["latestUnit"], json!({"kind":"episode","number":"1"}));
     assert!(row.get("units").is_none());
     let detail = app
         .oneshot(

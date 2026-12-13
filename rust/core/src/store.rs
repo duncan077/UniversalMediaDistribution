@@ -98,6 +98,7 @@ impl CatalogStore {
 
     fn configure_connection(connection: &Connection) -> Result<()> {
         crate::filters::register(connection)?;
+        crate::recent_activity::register(connection)?;
         connection.busy_timeout(Duration::from_secs(10))?;
         connection.set_prepared_statement_cache_capacity(64);
         let cache_kib = if cfg!(target_os = "android") {
@@ -334,7 +335,10 @@ impl CatalogStore {
                 )?
                 .execute(params![id, row.key, row.media, row.search, payload])?;
             transaction
-                .prepare_cached("INSERT INTO rust_catalog_summary(id,summary,is_adult) VALUES(?1,?2,?3)
+                .prepare_cached("INSERT INTO rust_catalog_summary(id,summary,is_adult)
+                    VALUES(?1,json_set(?2,'$.latestUnit',json(COALESCE(
+                        (SELECT unit FROM rust_catalog_recent_activity WHERE id=?1),?2->'$.latestUnit'
+                    ))),?3)
                     ON CONFLICT(id) DO UPDATE SET summary=excluded.summary,is_adult=excluded.is_adult")?
                 .execute(params![id, summary, row.adult])?;
             transaction
@@ -440,7 +444,8 @@ impl CatalogStore {
         let (filter, mut args) = page_filter(self.1, query, hide_adult);
         args.extend([cursor.into(), (count as i64 + 1).into()]);
         let column = if query.filters.summary {
-            "s.summary"
+            "CASE WHEN s.summary->'$.latestUnit' IS NULL
+              THEN json_set(s.summary,'$.latestUnit',json(umd_latest_unit(c.payload))) ELSE s.summary END"
         } else {
             "c.payload"
         };
@@ -1394,7 +1399,7 @@ fn encode_item(item: &CatalogItem, id: Uuid) -> Result<(String, String)> {
         metadata: item
             .metadata
             .iter()
-            .filter(|(key, value)| !crate::thumbnails::placeholder_artwork_field(key, value))
+            .filter(|(key, value)| key.as_str() != "latestUnit" && !crate::thumbnails::placeholder_artwork_field(key, value))
             .map(|(key, value)| (key.as_str(), value))
             .collect(),
     };
@@ -1405,6 +1410,8 @@ fn encode_item(item: &CatalogItem, id: Uuid) -> Result<(String, String)> {
     for key in ["units", "seasons", "sources", "distributionRights"] {
         row.metadata.remove(key);
     }
+    let latest = crate::recent_activity::latest_unit(item)?;
+    row.metadata.insert("latestUnit", &latest);
     Ok((payload, serde_json::to_string(&row)?))
 }
 
@@ -1457,17 +1464,23 @@ fn canonical_cursor(query: &CatalogQuery) -> Result<String> {
 
 const HIDE_ADULT_SQL: &str = " AND NOT s.is_adult";
 const RECENT_ADDITIONS_SQL: &str =
-    "SELECT payload FROM (
-        SELECT json_set(s.summary,'$.recentActivityAt',r.activity_at) payload
+    "WITH activity AS MATERIALIZED (
+        SELECT r.id,r.activity_at,r.unit,r.rowid seq
         FROM rust_catalog_recent_activity r JOIN rust_catalog_summary s ON s.id=r.id
         WHERE (NOT ?1 OR NOT s.is_adult) ORDER BY r.activity_at DESC, r.rowid DESC LIMIT 100
-     ) UNION ALL SELECT payload FROM (
-        SELECT json_set(s.summary,'$.recentActivityAt',NULL) payload
-        FROM rust_catalog_arrivals a JOIN rust_catalog_summary s ON s.id=a.id
-        WHERE (NOT ?1 OR NOT s.is_adult)
-          AND NOT EXISTS(SELECT 1 FROM rust_catalog_recent_activity r WHERE r.id=a.id)
-        ORDER BY a.rowid DESC LIMIT 100
-     ) LIMIT 100";
+     ), selected AS MATERIALIZED (
+        SELECT * FROM activity UNION ALL SELECT * FROM (
+            SELECT a.id,NULL,NULL,a.rowid
+            FROM rust_catalog_arrivals a JOIN rust_catalog_summary s ON s.id=a.id
+            WHERE (SELECT count(*) FROM activity)<100 AND (NOT ?1 OR NOT s.is_adult)
+              AND NOT EXISTS(SELECT 1 FROM rust_catalog_recent_activity r WHERE r.id=a.id)
+            ORDER BY a.rowid DESC LIMIT 100
+        ) LIMIT 100
+     ) SELECT json_set(s.summary,'$.recentActivityAt',r.activity_at,'$.latestUnit',json(COALESCE(
+           r.unit,s.summary->'$.latestUnit',(SELECT umd_latest_unit(c.payload) FROM rust_catalog c WHERE c.id=r.id)
+        )))
+        FROM selected r JOIN rust_catalog_summary s ON s.id=r.id
+        ORDER BY r.activity_at DESC,r.seq DESC";
 
 fn page_filter(
     profile: Uuid,

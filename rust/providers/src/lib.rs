@@ -68,7 +68,7 @@ impl Site {
             Self::Doramas => "https://doramasflix.in/",
             Self::Olympus => "https://olympusxyz.com/",
             Self::AnimeTmo => "https://animetmo.com/",
-            Self::Framex => "https://api.framextv.tech/",
+            Self::Framex => framex::FRAMEX_API_BASES[0],
         }
     }
 }
@@ -236,11 +236,7 @@ impl Provider {
         cookies: Option<Arc<Jar>>,
     ) -> Result<Self> {
         let urls: &[&str] = if site == Site::Framex {
-            &[
-                "https://api.framextv.tech/",
-                "https://api.framextv.xyz/",
-                "https://api.framextv.cc/",
-            ]
+            &framex::FRAMEX_API_BASES
         } else {
             &[site.base()]
         };
@@ -382,7 +378,7 @@ impl Provider {
                 && self
                     .base
                     .host_str()
-                    .is_some_and(|h| h.starts_with("api.framextv."))
+                    .is_some_and(framex::is_framex_api_host)
             {
                 FRAMEX_WEB_BASE.trim_end_matches('/').into()
             } else {
@@ -1062,6 +1058,7 @@ mod tests {
             <script>
                 var dp = new DPlayer({{ video: {{ url: atob('{hls_b64}') }} }});
                 var video = [];
+                video[0] = '<iframe src="/jkplayer/tengu?u=sample"></iframe>';
                 video[1] = '<iframe src="https://jkanime.net/jkplayer/c?u=123"></iframe>';
                 var servers = [
                     {{"server":"Streamwish","remote":"{streamwish_b64}"}},
@@ -1075,6 +1072,7 @@ mod tests {
         assert_eq!(streams[0]["url"], "https://cdn.example/hls/master.m3u8");
         assert_eq!(streams[0]["hls"], true);
         assert_eq!(streams[0]["embed"], false);
+        assert!(streams.iter().any(|s| s["label"] == "Tengu" && s["embed"] == true));
         assert!(streams
             .iter()
             .any(|s| s["url"] == "https://jkanime.net/jkplayer/c?u=123"

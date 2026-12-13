@@ -6,6 +6,14 @@ Checked 2026-09-09. This is a bounded sample, not a promise that every title or 
 
 All eight video providers receive the same `VideoHosterResolver` from `ApplicationComposition`. A supported host works across providers; there is no per-provider extractor allowlist. Matching uses URLs or player markup, not the displayed server name.
 
+## Rust retest on 2026-12-13
+
+- **FramexTV** redirects its player to `framextv.fun`. UMD uses `api.framextv.fun` first and keeps the verified API mirrors. Options listed in `alternates` are resolved when selected. Vidly, Bowler, Giant, Super Barbarian and Root Rider returned valid HLS playlists for the sampled movie. Musketeer returned HLS for the sampled TV episode. [Current player](https://framextv.fun/)
+- **SeriesFlix** serves its catalog on `seriesflixhd.homes`, with listing, season and episode links still pointing to `seriesflixhd.digital`. UMD accepts both and keeps the same catalog IDs. The directory returned 40 entries, and Rick y Morty and Tulsa King returned episode sources. [SeriesFlix directory](https://seriesflixhd.homes/series-online/)
+- **JKAnime** exposes Tengu in its player list. The Windows resolver read its HLS playlist and obtained MP4 bytes from the Mixdrop mirror `mdbekjwqa.pw`, which redirected to `mxdrop.click`. [JKAnime episode](https://jkanime.net/naruto/1/)
+- **PoseidonHD2** hands Vidara embeds to `pioqthn.com`. The resolver follows the declared mirror for the same video ID. The Percy Jackson sample reached the Vidara WebView player. [PoseidonHD2](https://www.poseidonhd2.co/)
+- **Availability**. Fourteen of the fifteen checked providers returned a catalog and detail sample after the fixes. TioPlus timed out and has no confirmed replacement. The sampled Doodstream domain `d-s.io` failed DNS and HGCloud served a JavaScript loader. [TioPlus status](https://iwebtv.app/site-status/tioplus-app)
+
 ## Rust retest on 2026-11-24
 
 The Tauri client inventoried the sources for one title in each of ten video providers. It used search when the recent list was empty. This check records which servers each provider returned and exercises selected sources through the Windows client.

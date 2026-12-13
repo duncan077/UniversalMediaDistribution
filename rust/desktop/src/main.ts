@@ -37,6 +37,7 @@ export interface CatalogItem {
   releaseDate?: string | null;
   publicationStatus?: string | null;
   recentActivityAt?: string | null;
+  latestUnit?: ShelfUnit | null;
   genres?: string[];
   categories?: string[];
   alternativeNames?: { name?: string; language?: string | null; aliasType?: string | null }[];
@@ -576,9 +577,15 @@ function favoriteButton(item: CatalogItem, withText = false) {
   return button;
 }
 
-type ShelfUnit = { kind: string; number: string; later: boolean };
+type ShelfUnit = { kind: string; number: string; season?: string | number | null; later?: boolean };
 const queuedBadges = new Map<string, HTMLElement[]>();
 let badgeTimer: ReturnType<typeof setTimeout> | undefined;
+
+function unitLabel(unit?: ShelfUnit | null) {
+  if (!unit || typeof unit.number !== "string" || !unit.number) return;
+  const label = ui(unit.kind === "episode" ? "Episodio" : unit.kind === "track" ? "Pista" : "Capítulo") + " " + unit.number;
+  return unit.kind === "episode" && unit.season != null ? ui("Temporada {0}", unit.season) + " · " + label : label;
+}
 
 function queueUnitBadge(id: string, info: HTMLElement) {
   const cards = queuedBadges.get(id) ?? [];
@@ -595,11 +602,16 @@ function queueUnitBadge(id: string, info: HTMLElement) {
       try {
         const units = await invokeProfile<Record<string, ShelfUnit>>("shelf_units", {ids: group});
         for (const [key, unit] of Object.entries(units)) {
-          if (!unit.later) continue;
-          const name = ui(unit.kind === "episode" ? "Episodio" : unit.kind === "track" ? "Pista" : "Capítulo");
-          const text = ui("Nuevo") + " · " + name + " " + unit.number;
+          const label = unitLabel(unit);
+          if (!label) continue;
           for (const card of pending.get(key) ?? []) {
-            if (card.isConnected) card.append(node("span", text, "entry-badge progress"));
+            if (!card.isConnected) continue;
+            const existing = card.querySelector<HTMLElement>(".entry-badge");
+            if (existing && (!unit.later || existing.textContent !== label)) continue;
+            const pill = existing ?? node("span", undefined, "entry-badge");
+            pill.textContent = unit.later ? ui("Nuevo") + " · " + label : label;
+            pill.classList.toggle("progress", !!unit.later);
+            if (!existing) card.append(pill);
           }
         }
       } catch (error) { console.warn("shelf_units", error); }
@@ -622,7 +634,13 @@ export function titleCard(item: CatalogItem, onOpen: () => void, local: boolean,
     node("h3", displayTitle(item)),
     node("p", [mediaLabel(item), item.releaseYear ?? item.releaseDate?.slice(0, 4)].filter(Boolean).join(" · ")),
   );
-  if (local) queueUnitBadge(item.syncId, info);
+  const subtype = item.subtype.split(".").at(-1)?.replace(/[- ]/g, "_").toLowerCase();
+  if (subtype !== "movie" && subtype !== "anime_movie") {
+    const latest = unitLabel(item.latestUnit);
+    const recent = "recentActivityAt" in item;
+    if (latest) info.append(node("span", latest, recent ? "entry-badge progress" : "entry-badge"));
+    if (local && !(latest && recent)) queueUnitBadge(item.syncId, info);
+  }
   open.append(info);
   open.addEventListener("click", onOpen);
   card.append(open);

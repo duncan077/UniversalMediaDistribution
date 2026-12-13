@@ -244,6 +244,11 @@ pub(crate) fn jk_extract_streams(episode_url: &Url, html: &str) -> Result<Vec<Va
         let player_page = super::streamtape_player_page(&url);
         let hls = !player_page && (force_hls || url.path().ends_with(".m3u8"));
         let mp4 = !player_page && url.path().ends_with(".mp4");
+        let label = if url.origin() == episode_url.origin() && url.path() == "/jkplayer/tengu" {
+            "Tengu".into()
+        } else {
+            label
+        };
         let entry = json!({
             "url": url.to_string(),
             "hls": hls,

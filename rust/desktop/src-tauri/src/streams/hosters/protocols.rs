@@ -233,6 +233,7 @@ pub(super) fn known(url: &Url) -> bool {
                 "mixdrop.is",
                 "mixdrop.top",
                 "miixdrop.top",
+                "mdbekjwqa.pw",
                 "mxdrop.click",
             ],
         )
