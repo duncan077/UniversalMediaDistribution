@@ -158,6 +158,7 @@ pub struct Provider {
     doramas_batches: bool,
     doramas_routes: Option<doramas::EpisodeRoutes>,
     olympus_routes: Option<indexed::OlympusChapters>,
+    anime_tmo_index_php: bool,
     leer_decoder: Option<(Url, Instant, (String, String))>,
     filter_genres: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -195,6 +196,7 @@ impl Provider {
             doramas_batches: true,
             doramas_routes: None,
             olympus_routes: None,
+            anime_tmo_index_php: false,
             leer_decoder: None,
             filter_genres: None,
         }
@@ -535,13 +537,7 @@ impl Provider {
             Site::Cinema(site) => self.cinema_updates(site).await,
             Site::Framex => self.framex_updates().await,
             Site::Olympus => self.olympus_updates().await,
-            Site::AnimeTmo => Ok(self
-                .index()
-                .await?
-                .iter()
-                .take(24)
-                .map(indexed::CompactEntry::entry)
-                .collect()),
+            Site::AnimeTmo => self.anime_updates().await,
         }
     }
     pub async fn detail(&mut self, e: &Entry) -> Result<CatalogItem> {

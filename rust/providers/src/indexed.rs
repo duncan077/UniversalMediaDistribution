@@ -23,6 +23,24 @@ fn text(doc: &Document, selector: &str) -> String {
     clean(&doc.select(selector).first().text())
 }
 
+pub(super) fn anime_tmo_page(path: &str) -> Option<(&str, Option<&str>)> {
+    let path = path.trim_matches('/');
+    let path = path.strip_prefix("index.php/").unwrap_or(path);
+    let (kind, rest) = path.split_once('/')?;
+    let (slug, episode) = match kind {
+        "anime" if !rest.contains('/') => (rest, None),
+        "ver" => {
+            let (slug, number) = rest.split_once('/')?;
+            if number.is_empty() || number.contains('/') {
+                return None;
+            }
+            (slug, Some(number))
+        }
+        _ => return None,
+    };
+    segment(slug, 200).then_some((slug, episode))
+}
+
 pub(super) fn book(slug: &str, name: &str, thumb: Option<String>) -> Entry {
     Entry {
         external_id: slug.into(),
@@ -576,6 +594,55 @@ impl Provider {
             })
             .collect()
     }
+    async fn anime_tmo_html(&mut self, route: &str) -> Result<String> {
+        // WordPress can serve the public pages through index.php when the pretty URLs fail.
+        let preferred = self.anime_tmo_index_php;
+        let path = |index_php| {
+            if index_php {
+                format!("index.php/{route}")
+            } else {
+                route.to_owned()
+            }
+        };
+        match self.html(&path(preferred)).await {
+            Err(error) if error.status == Some(404) => {
+                let html = self.html(&path(!preferred)).await?;
+                self.anime_tmo_index_php = !preferred;
+                Ok(html)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) async fn anime_updates(&mut self) -> Result<Vec<Entry>> {
+        let html = self.html("").await?;
+        let base = self.base.clone();
+        let index = self.index().await?;
+        let doc = Document::from(html);
+        let mut seen = HashSet::new();
+        Ok(doc
+            .select("#tab-populares a[href]")
+            .iter()
+            .filter_map(|a| {
+                let href = base.join(&a.attr("href")?).ok()?;
+                if href.origin() != base.origin() {
+                    return None;
+                }
+                let (slug, Some(_)) = anime_tmo_page(href.path())? else {
+                    return None;
+                };
+                if !seen.insert(slug.to_owned()) {
+                    return None;
+                }
+                index
+                    .iter()
+                    .find(|e| e.external_id.split_once('/').is_some_and(|(_, s)| s == slug))
+                    .map(CompactEntry::entry)
+            })
+            .take(24)
+            .collect())
+    }
+
     pub async fn anime_streams(&mut self, external: &str, number: &str) -> Result<Vec<Value>> {
         let (_, slug) = external.split_once('/').ok_or_else(invalid)?;
         if self.site != Site::AnimeTmo
@@ -589,7 +656,7 @@ impl Provider {
         {
             return Err(invalid());
         }
-        let html = self.html(&format!("ver/{slug}/{number}/")).await?;
+        let html = self.anime_tmo_html(&format!("ver/{slug}/{number}/")).await?;
         extract_anime_streams(&self.base, &html)
     }
     pub(super) async fn anime_detail(&mut self, e: &Entry) -> Result<Value> {
@@ -597,7 +664,7 @@ impl Provider {
         if id.parse::<u64>().ok().is_none_or(|n| n == 0) || !segment(slug, 200) {
             return Err(invalid());
         }
-        let doc = Document::from(self.html(&format!("anime/{slug}/")).await?);
+        let doc = Document::from(self.anime_tmo_html(&format!("anime/{slug}/")).await?);
         let title = text(&doc, "h1.element-title");
         if title.is_empty() {
             return Err(invalid());
@@ -659,7 +726,6 @@ impl Provider {
             }
         }
         item["alternativeNames"] = json!(aliases);
-        let prefix = format!("/ver/{slug}/");
         let mut entries = BTreeMap::new();
         for a in doc.select("a.az-ep-card[href]").iter() {
             let Some(u) = a.attr("href").and_then(|s| self.base.join(&s).ok()) else {
@@ -668,10 +734,10 @@ impl Provider {
             if u.origin() != self.base.origin() {
                 continue;
             }
-            let Some(n) = u.path().trim_end_matches('/').strip_prefix(&prefix) else {
+            let Some((episode_slug, Some(n))) = anime_tmo_page(u.path()) else {
                 continue;
             };
-            if !n.is_empty()
+            if episode_slug == slug
                 && n.len() <= 80
                 && n.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))

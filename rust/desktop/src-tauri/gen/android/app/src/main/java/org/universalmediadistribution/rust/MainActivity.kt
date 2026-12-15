@@ -23,6 +23,14 @@ import kotlin.math.roundToInt
 class MainActivity : TauriActivity() {
   private val television: Boolean
     get() = (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+
+  @androidx.annotation.Keep
+  fun updateDistribution(): String = when {
+    BuildConfig.UMD_ANDROID_TV_APK -> "android-tv"
+    television || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) -> "android-on-tv"
+    else -> "android"
+  }
+
   private var provider: Pair<String, WebView>? = null
   private val providerBack = object : OnBackPressedCallback(false) {
     override fun handleOnBackPressed() = focusLibrary(true)

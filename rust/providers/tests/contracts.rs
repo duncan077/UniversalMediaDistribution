@@ -24,6 +24,50 @@ async fn source(site: &str, router: Router) -> Provider {
 }
 
 #[tokio::test]
+async fn animetmo_crawls_recent_episodes_when_pretty_urls_return_404() {
+    let base = Url::parse("https://animetmo.com/").unwrap();
+    let mut provider = Provider::new(Site::AnimeTmo, base.clone(), reqwest::Client::new(), Duration::ZERO);
+    provider.set_external_fetcher(Arc::new(|request| Box::pin(async move {
+        let (status, html) = match request.url.path() {
+            "/" => (200, r#"<div id="tab-populares">
+                <a href="/ver/recent/2">Episodio 2</a>
+                <a href="/index.php/ver/recent/1">Episodio 1</a>
+                <a href="https://different.example/ver/old/1">Otro dominio</a>
+                </div><a href="/ver/old/1">Popular</a>"#),
+            "/wp-content/uploads/az-catalog.json" => (200, r#"[
+                {"id":1,"slug":"old","title":"Old"},
+                {"id":2,"slug":"recent","title":"Recent"}
+            ]"#),
+            "/anime/recent/" => (404, ""),
+            "/index.php/anime/recent/" => (200, r#"
+                <h1 class="element-title">Recent</h1>
+                <a class="az-ep-card" href="/ver/recent/2">Episodio 2</a>
+                <a class="az-ep-card" href="/index.php/ver/recent/1">Episodio 1</a>
+                <a class="az-ep-card" href="/ver/old/9">Otro título</a>"#),
+            "/index.php/ver/recent/2/" => (200, r#"
+                <button class="az-srv-btn" data-url="https://video.example/embed/42">Servidor</button>"#),
+            unexpected => panic!("Unexpected AnimeTMO request {unexpected}"),
+        };
+        Ok(ExternalPage {
+            bytes: html.as_bytes().to_vec(), final_url: request.url, status, retry_after: None,
+        })
+    })));
+
+    let updates = provider.updates().await.unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].external_id, "2/recent");
+    let detail = provider.detail(&updates[0]).await.unwrap();
+    let episodes = detail.metadata["units"].as_array().unwrap();
+    assert_eq!(episodes.len(), 2);
+    assert_eq!(episodes[0]["displayNumber"], "1");
+    assert_eq!(episodes[1]["displayNumber"], "2");
+    let players = provider.anime_streams(&updates[0].external_id, "2").await.unwrap();
+    assert_eq!(players[0]["url"], "https://video.example/embed/42");
+    let page = provider.inspect_page(&base.join("index.php/ver/recent/2").unwrap(), "").await.unwrap();
+    assert_eq!(page.title.unwrap().external_id, updates[0].external_id);
+}
+
+#[tokio::test]
 async fn manhwaweb_lists_version_only_chapters_and_reads_both_api_formats() {
     let base = Url::parse("https://manhwaweb.com/").unwrap();
     let mut provider = Provider::new(Site::Manhwa, base, reqwest::Client::new(), Duration::ZERO);

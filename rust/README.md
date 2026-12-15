@@ -184,8 +184,13 @@ la entrada de Android TV. Firmá los APK de distribución con la misma clave
 que usaste para las instalaciones que quieras actualizar.
 
 En Android se pueden elegir documentos o varias imágenes con el selector del sistema.
-El mismo APK incluye una entrada para el lanzador de Android TV. Usá las flechas para
-cambiar el foco, el botón central para seleccionar y Atrás para cerrar la pantalla activa.
+La edición de Android TV se publica por separado como `UMD-<versión>-android-tv-universal.apk`.
+El APK de TV declara Leanback y conserva el identificador, la firma y el mínimo de Android 7.0 (API 24).
+En el equipo de publicación, `eng/Publish-AndroidApk.ps1 -AndroidTvOnly` construye y firma el APK.
+`eng/Publish-Production.ps1 -AndroidTvOnly` publica únicamente su descarga y su aviso de actualización.
+`-WebsiteOnly` permite regenerar el enlace de TV a partir del aviso ya disponible.
+En TV, usá las flechas para cambiar
+el foco, el botón central para seleccionar y Atrás para cerrar la pantalla activa.
 
 ## Ejecutar servidor
 
@@ -364,7 +369,7 @@ Extraé el ZIP completo. En Windows abrí `umd-desktop.exe` con el runtime WebVi
 
 En **Configuración → Actualizaciones**, **Actualizar y reiniciar** descarga y verifica el ZIP, lo descomprime y reinicia UMD en la misma carpeta portable. La carpeta debe permitir escritura. Si la nueva versión falla al iniciar, UMD intenta restaurar la anterior. En Android y Android TV, **Descargar e instalar** abre el instalador del sistema y puede pedir permiso para instalar desde UMD. La biblioteca y los perfiles se conservan en el directorio de datos del usuario.
 
-El canal de escritorio es `tauri-portable`. Los nombres de los ZIP incluyen la versión y el destino, por ejemplo `UMD-0.1.10-win-x64.zip` y `UMD-0.1.10-linux-x64.zip`. El cliente comprueba la firma ECDSA P-256, el SHA-256, el tamaño y la identidad, versión y arquitectura declaradas dentro del ZIP. Android y Android TV siguen usando APK y el canal `tauri-stable`. La clave pública incorporada corresponde a `umd-release-1`. Para compilar una distribución con otra clave, definí `UMD_UPDATE_SIGNING_KEY_ID` y `UMD_UPDATE_SIGNING_PUBLIC_KEY` durante la compilación; la segunda variable contiene la clave pública SPKI DER en base64. La clave privada se usa en el equipo de publicación.
+El canal de escritorio es `tauri-portable`. Los nombres de los ZIP incluyen la versión y el destino, por ejemplo `UMD-0.1.10-win-x64.zip` y `UMD-0.1.10-linux-x64.zip`. El cliente comprueba la firma ECDSA P-256, el SHA-256, el tamaño y la identidad, versión y arquitectura declaradas dentro del ZIP. Android usa el canal `tauri-stable` y la edición dedicada de Android TV usa `tauri-tv`. El APK compartido conserva el lanzador de TV y, al actualizarse a una compilación que reconoce ambos canales, consulta primero `tauri-tv` en televisores. Las versiones anteriores también se pueden migrar instalando directamente un APK de TV con un número de versión mayor. La clave pública incorporada corresponde a `umd-release-1`. Para compilar una distribución con otra clave, definí `UMD_UPDATE_SIGNING_KEY_ID` y `UMD_UPDATE_SIGNING_PUBLIC_KEY` durante la compilación; la segunda variable contiene la clave pública SPKI DER en base64. La clave privada se usa en el equipo de publicación.
 
 ## Alcance y próximos pasos
 

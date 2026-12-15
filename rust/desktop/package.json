@@ -1,7 +1,7 @@
 {
   "name": "umd-desktop",
   "private": true,
-  "version": "0.1.43",
+  "version": "0.1.44",
   "type": "module",
   "scripts": {
     "predev": "node prepare-pdf.mjs",

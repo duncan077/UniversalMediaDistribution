@@ -13,6 +13,7 @@ val tauriProperties = Properties().apply {
         propFile.inputStream().use { load(it) }
     }
 }
+val androidTvApk = providers.environmentVariable("UMD_ANDROID_TV_APK").orElse("0").get() == "1"
 
 android {
     System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }?.let { ndk ->
@@ -26,6 +27,8 @@ android {
     namespace = "org.universalmediadistribution.rust"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
+        manifestPlaceholders["requiresLeanback"] = androidTvApk.toString()
+        buildConfigField("boolean", "UMD_ANDROID_TV_APK", androidTvApk.toString())
         applicationId = "org.universalmediadistribution.rust"
         minSdk = 24
         targetSdk = 37

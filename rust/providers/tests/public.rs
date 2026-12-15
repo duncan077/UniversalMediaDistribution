@@ -51,6 +51,27 @@ async fn public_catalog_and_title() {
 }
 
 #[tokio::test]
+#[ignore = "consulta AnimeTMO y verifica los títulos que fallaban en el crawler"]
+async fn animetmo_recent_updates_and_previous_failures() {
+    let mut source = Provider::open(Site::AnimeTmo).await.unwrap();
+    let page = source.page(None).await.unwrap();
+    for id in ["10011/bloodivores", "10025/bubuki-buranki-hoshi-no-kyojin", "10039/battery"] {
+        let entry = page.items.iter().find(|entry| entry.external_id == id).unwrap();
+        let item = source.detail(entry).await.unwrap();
+        let units = item.metadata["units"].as_array().unwrap();
+        assert!(!units.is_empty(), "{id}");
+        println!("{id}: {} episodios", units.len());
+    }
+    let latest = source.updates().await.unwrap();
+    assert!(!latest.is_empty());
+    println!("AnimeTMO: {} títulos con episodios recientes en portada", latest.len());
+
+    let streams = source.anime_streams("65491/seitokai-ni-mo-ana-wa-aru", "10").await.unwrap();
+    assert!(!streams.is_empty());
+    println!("AnimeTMO: {} opciones de video para un episodio", streams.len());
+}
+
+#[tokio::test]
 #[ignore = "consulta películas y episodios públicos de Poseidon HD2"]
 async fn poseidon_movie_and_episode_list_playback_sources() {
     let mut source = Provider::open(Site::parse("poseidon-hd2").unwrap()).await.unwrap();

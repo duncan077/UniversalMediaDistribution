@@ -425,14 +425,8 @@ impl Provider {
         if self.site != Site::AnimeTmo {
             return Ok(inspect_html(self.site, &self.base, url, html));
         }
-        let slug_from_path = |path: &str| -> Option<String> {
-            let parts: Vec<_> = path.trim_matches('/').split('/').collect();
-            match parts.as_slice() {
-                ["anime", slug] | ["ver", slug, _] if segment(slug, 200) => {
-                    Some((*slug).to_owned())
-                }
-                _ => None,
-            }
+        let slug_from_path = |path: &str| {
+            indexed::anime_tmo_page(path).map(|(slug, _)| slug.to_owned())
         };
         let current_slug = slug_from_path(url.path());
         let page_slugs = {

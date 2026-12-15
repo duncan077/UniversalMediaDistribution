@@ -20,11 +20,12 @@ use uuid::Uuid;
 #[cfg(desktop)]
 pub(crate) mod desktop;
 
-const CHANNEL: &str = if cfg!(target_os = "android") {
-    "tauri-stable"
-} else {
-    "tauri-portable"
-};
+#[cfg(not(target_os = "android"))]
+const DESKTOP_CHANNEL: &str = "tauri-portable";
+#[cfg(any(test, target_os = "android"))]
+const ANDROID_CHANNEL: &str = "tauri-stable";
+#[cfg(any(test, target_os = "android"))]
+const TV_CHANNEL: &str = "tauri-tv";
 const KEY_ID: &str = "umd-release-1";
 const PUBLIC_KEY: &str = include_str!("../umd-release-1.public.spki.base64");
 const MAX_PACKAGE: u64 = 2 * 1024 * 1024 * 1024;
@@ -139,6 +140,7 @@ fn trusted_signer() -> CommandResult<Trust> {
 }
 fn checked_manifest(
     m: Manifest,
+    channel: &str,
     source: &Url,
     current: &Version,
     trust: &Trust,
@@ -151,7 +153,7 @@ fn checked_manifest(
         || version.major > 255
         || version.minor > 255
         || version.patch > 65535
-        || m.channel != CHANNEL
+        || m.channel != channel
         || m.runtime_identifier != target()?
         || m.signing_key_id != trust.id
         || m.signature_algorithm != "ECDSA-P256-SHA256"
@@ -201,9 +203,25 @@ async fn discover(
     base: &Url,
     current: &Version,
     trust: &Trust,
+    channels: &[&str],
 ) -> CommandResult<Option<Candidate>> {
+    let runtime = target()?;
+    for &channel in channels {
+        if let Some(manifest) = fetch_manifest(http, base, channel, runtime).await? {
+            return checked_manifest(manifest, channel, base, current, trust);
+        }
+    }
+    Ok(None)
+}
+
+async fn fetch_manifest(
+    http: &Client,
+    base: &Url,
+    channel: &str,
+    runtime: &str,
+) -> CommandResult<Option<Manifest>> {
     let url = base
-        .join(&format!("api/v1/releases/{CHANNEL}/{}/latest", target()?))
+        .join(&format!("api/v1/releases/{channel}/{runtime}/latest"))
         .map_err(|e| e.to_string())?;
     let mut res = http
         .get(url)
@@ -222,9 +240,9 @@ async fn discover(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let manifest = serde_json::from_slice(&bytes)
-        .map_err(|_| "El servidor devolvió un manifiesto inválido.")?;
-    checked_manifest(manifest, base, current, trust)
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| "El servidor devolvió un manifiesto inválido.".into())
 }
 fn source(store: &CatalogStore) -> CommandResult<Url> {
     let address = store
@@ -247,16 +265,57 @@ pub async fn check_update(
         .try_lock()
         .map_err(|_| "Ya hay una actualización en curso.")?;
     *slot = UpdateState::default();
+    #[cfg(target_os = "android")]
+    let channels = android_update_channels(&app).await?;
+    #[cfg(not(target_os = "android"))]
+    let channels = &[DESKTOP_CHANNEL];
     let found = discover(
         &client()?,
         &source(&store)?,
         &app.package_info().version,
         &trusted_signer()?,
+        channels,
     )
     .await?;
     let offer = found.as_ref().map(|c| c.offer.clone());
     slot.candidate = found;
     Ok(offer)
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn android_channels(distribution: &str) -> CommandResult<&'static [&'static str]> {
+    match distribution {
+        "android-tv" => Ok(&[TV_CHANNEL]),
+        // The shared APK is still installable on TVs already on the original channel.
+        "android-on-tv" => Ok(&[TV_CHANNEL, ANDROID_CHANNEL]),
+        "android" => Ok(&[ANDROID_CHANNEL]),
+        _ => Err("No se pudo identificar el canal de actualización de Android.".into()),
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn android_update_channels(app: &AppHandle) -> CommandResult<&'static [&'static str]> {
+    use jni::objects::JString;
+    use tauri::Manager;
+    let main = app.get_webview_window("main").ok_or("Falta la ventana principal.")?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    main.with_webview(move |web| {
+        web.jni_handle().exec(move |env, activity, _| {
+            let distribution = (|| -> jni::errors::Result<String> {
+                let value = env.call_method(activity, "updateDistribution", "()Ljava/lang/String;", &[])?.l()?;
+                let value = JString::from(value);
+                let name = env.get_string(&value)?;
+                Ok(name.into())
+            })();
+            if distribution.is_err() {
+                let _ = env.exception_clear();
+            }
+            let _ = tx.send(distribution.ok());
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    let name = rx.await.ok().flatten().ok_or("No se pudo identificar la edición de Android.")?;
+    android_channels(&name)
 }
 
 #[derive(Clone, Serialize)]
@@ -584,7 +643,7 @@ mod tests {
     fn manifest(bytes: &[u8], url: &str, key: &SigningKey, version: &str) -> serde_json::Value {
         let hash = Sha256::digest(bytes);
         let sig: Signature = key.sign_prehash(&hash).unwrap();
-        json!({"version":version,"channel":CHANNEL,"runtimeIdentifier":target().unwrap(),
+        json!({"version":version,"channel":DESKTOP_CHANNEL,"runtimeIdentifier":target().unwrap(),
             "downloadUri":url,"sizeBytes":bytes.len(),"sha256":format!("{hash:x}"),"releaseNotes":"Notas",
             "signingKeyId":"qa","signatureAlgorithm":"ECDSA-P256-SHA256","signature":STANDARD.encode(sig.to_bytes())})
     }
@@ -601,7 +660,7 @@ mod tests {
             "1.1.0",
         );
         let check = |doc: serde_json::Value| {
-            checked_manifest(serde_json::from_value(doc).unwrap(), &base, &v, &trust)
+            checked_manifest(serde_json::from_value(doc).unwrap(), DESKTOP_CHANNEL, &base, &v, &trust)
         };
         assert!(check(doc.clone()).unwrap().is_some());
         for (field, bad) in [
@@ -641,18 +700,58 @@ mod tests {
             &key,
             version,
         );
-        let route = format!("/library/api/v1/releases/{CHANNEL}/{}/latest", target()?);
+        let route = format!("/library/api/v1/releases/{DESKTOP_CHANNEL}/{}/latest", target()?);
         let app = Router::new()
             .route(&route, get(move || async move { Json(info) }))
             .route("/library/package.zip", get(move || async move { served }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = client()?;
-        let candidate = discover(&http, &base, &Version::new(0, 0, 0), &trust)
+        let candidate = discover(&http, &base, &Version::new(0, 0, 0), &trust, &[DESKTOP_CHANNEL])
             .await?
             .unwrap();
         let result = stage(&http, &candidate, |_| {}, None).await;
         server.abort();
         result
+    }
+
+    #[tokio::test]
+    async fn tv_updates_use_their_own_channel_and_only_the_shared_apk_can_fall_back() {
+        let (key, trust) = signer();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let make_manifest = |channel: &str, version: &str| {
+            let mut info = manifest(b"package", base.join("package.zip").unwrap().as_str(), &key, version);
+            info["channel"] = json!(channel);
+            info
+        };
+        let mobile = make_manifest(ANDROID_CHANNEL, "1.2.0");
+        let tv = make_manifest(TV_CHANNEL, "1.1.0");
+        let tv_published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tv_route = tv_published.clone();
+        let runtime = target().unwrap();
+        let router = Router::new()
+            .route(&format!("/api/v1/releases/{ANDROID_CHANNEL}/{runtime}/latest"), get(move || async move { Json(mobile) }))
+            .route(&format!("/api/v1/releases/{TV_CHANNEL}/{runtime}/latest"), get(move || async move {
+                use axum::response::IntoResponse;
+                if tv_route.load(std::sync::atomic::Ordering::Relaxed) {
+                    Json(tv).into_response()
+                } else {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let http = client().unwrap();
+        let current = Version::new(1, 0, 0);
+        let shared = android_channels("android-on-tv").unwrap();
+        let dedicated = android_channels("android-tv").unwrap();
+        let mobile = android_channels("android").unwrap();
+        assert!(discover(&http, &base, &current, &trust, dedicated).await.unwrap().is_none());
+        assert_eq!(discover(&http, &base, &current, &trust, shared).await.unwrap().unwrap().offer.version, Version::new(1, 2, 0));
+        tv_published.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(discover(&http, &base, &current, &trust, shared).await.unwrap().unwrap().offer.version, Version::new(1, 1, 0));
+        assert_eq!(discover(&http, &base, &current, &trust, mobile).await.unwrap().unwrap().offer.version, Version::new(1, 2, 0));
+        assert!(discover(&http, &base, &Version::new(1, 1, 0), &trust, shared).await.unwrap().is_none());
+        server.abort();
     }
     #[tokio::test]
     async fn only_matching_verified_archives_can_be_staged() {
