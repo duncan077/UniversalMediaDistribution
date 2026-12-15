@@ -184,7 +184,8 @@ la entrada de Android TV. Firmá los APK de distribución con la misma clave
 que usaste para las instalaciones que quieras actualizar.
 
 En Android se pueden elegir documentos o varias imágenes con el selector del sistema.
-La edición de Android TV se publica por separado como `UMD-<versión>-android-tv-universal.apk`.
+La edición de Android TV se publica por separado como `UMD-<versión>-android-tv-universal.apk`
+para `arm64-v8a` y `armeabi-v7a`. En equipos x86 y x86_64 se usa el APK general de Android.
 El APK de TV declara Leanback y conserva el identificador, la firma y el mínimo de Android 7.0 (API 24).
 En el equipo de publicación, `eng/Publish-AndroidApk.ps1 -AndroidTvOnly` construye y firma el APK.
 `eng/Publish-Production.ps1 -AndroidTvOnly` publica únicamente su descarga y su aviso de actualización.

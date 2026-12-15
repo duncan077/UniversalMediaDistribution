@@ -283,12 +283,13 @@ pub async fn check_update(
 }
 
 #[cfg(any(test, target_os = "android"))]
-fn android_channels(distribution: &str) -> CommandResult<&'static [&'static str]> {
+fn android_channels(distribution: &str, runtime: &str) -> CommandResult<&'static [&'static str]> {
+    let tv_supported = matches!(runtime, "android-arm64" | "android-arm");
     match distribution {
-        "android-tv" => Ok(&[TV_CHANNEL]),
+        "android-tv" if tv_supported => Ok(&[TV_CHANNEL]),
         // The shared APK is still installable on TVs already on the original channel.
-        "android-on-tv" => Ok(&[TV_CHANNEL, ANDROID_CHANNEL]),
-        "android" => Ok(&[ANDROID_CHANNEL]),
+        "android-on-tv" if tv_supported => Ok(&[TV_CHANNEL, ANDROID_CHANNEL]),
+        "android" | "android-on-tv" | "android-tv" => Ok(&[ANDROID_CHANNEL]),
         _ => Err("No se pudo identificar el canal de actualización de Android.".into()),
     }
 }
@@ -315,7 +316,7 @@ async fn android_update_channels(app: &AppHandle) -> CommandResult<&'static [&'s
     })
     .map_err(|e| e.to_string())?;
     let name = rx.await.ok().flatten().ok_or("No se pudo identificar la edición de Android.")?;
-    android_channels(&name)
+    android_channels(&name, target()?)
 }
 
 #[derive(Clone, Serialize)]
@@ -742,9 +743,14 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let http = client().unwrap();
         let current = Version::new(1, 0, 0);
-        let shared = android_channels("android-on-tv").unwrap();
-        let dedicated = android_channels("android-tv").unwrap();
-        let mobile = android_channels("android").unwrap();
+        let shared = android_channels("android-on-tv", "android-arm64").unwrap();
+        let dedicated = android_channels("android-tv", "android-arm").unwrap();
+        let mobile = android_channels("android", "android-arm64").unwrap();
+        for runtime in ["android-x86", "android-x64"] {
+            for edition in ["android", "android-on-tv", "android-tv"] {
+                assert_eq!(android_channels(edition, runtime).unwrap(), mobile);
+            }
+        }
         assert!(discover(&http, &base, &current, &trust, dedicated).await.unwrap().is_none());
         assert_eq!(discover(&http, &base, &current, &trust, shared).await.unwrap().unwrap().offer.version, Version::new(1, 2, 0));
         tv_published.store(true, std::sync::atomic::Ordering::Relaxed);

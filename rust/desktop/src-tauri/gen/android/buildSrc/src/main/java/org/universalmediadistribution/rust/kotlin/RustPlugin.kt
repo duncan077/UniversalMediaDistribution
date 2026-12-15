@@ -17,13 +17,21 @@ open class RustPlugin : Plugin<Project> {
     override fun apply(project: Project) = with(project) {
         config = extensions.create("rust", Config::class.java)
 
-        val defaultAbiList = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64");
-        val abiList = (findProperty("abiList") as? String)?.split(',') ?: defaultAbiList
-
-        val defaultArchList = listOf("arm64", "arm", "x86", "x86_64");
+        val defaultAbiList = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+        val defaultArchList = listOf("arm64", "arm", "x86", "x86_64")
+        val androidTvApk = providers.environmentVariable("UMD_ANDROID_TV_APK").orNull == "1"
+        val tvAbis = setOf("arm64-v8a", "armeabi-v7a")
+        val supportedAbis = defaultArchList.zip(defaultAbiList)
+            .filter { (_, abi) -> !androidTvApk || abi in tvAbis }.toMap()
+        val abiList = ((findProperty("abiList") as? String)?.split(',') ?: supportedAbis.values)
+            .filter { it in supportedAbis.values }
         val archList = (findProperty("archList") as? String)?.split(',') ?: defaultArchList
 
         val targetsList = (findProperty("targetList") as? String)?.split(',') ?: listOf("aarch64", "armv7", "i686", "x86_64")
+        val targets = targetsList.zip(archList).filter { (_, arch) -> arch in supportedAbis }
+        require(abiList.isNotEmpty() && targets.isNotEmpty()) {
+            "No supported Android architectures were selected for this edition."
+        }
 
         extensions.configure<ApplicationExtension> {
             @Suppress("UnstableApiUsage")
@@ -35,11 +43,11 @@ open class RustPlugin : Plugin<Project> {
                         abiFilters += abiList
                     }
                 }
-                defaultArchList.forEachIndexed { index, arch ->
+                supportedAbis.forEach { (arch, abi) ->
                     create(arch) {
                         dimension = "abi"
                         ndk {
-                            abiFilters.add(defaultAbiList[index])
+                            abiFilters.add(abi)
                         }
                     }
                 }
@@ -59,9 +67,7 @@ open class RustPlugin : Plugin<Project> {
 
                 tasks["mergeUniversal${profileCapitalized}JniLibFolders"].dependsOn(buildTask)
 
-                for (targetPair in targetsList.withIndex()) {
-                    val targetName = targetPair.value
-                    val targetArch = archList[targetPair.index]
+                for ((targetName, targetArch) in targets) {
                     val targetArchCapitalized = targetArch.replaceFirstChar { it.uppercase() }
                     val targetBuildTask = project.tasks.register(
                         "rustBuild$targetArchCapitalized$profileCapitalized",
