@@ -805,9 +805,14 @@ pub(crate) fn cinema_video_links(
                             if let Some(servers) = servers.as_array() {
                                 let mut ordered: Vec<_> = servers.iter().take(200).collect();
                                 ordered.sort_by_key(|server| {
-                                    !server["cyberlocker"]
-                                        .as_str()
-                                        .is_some_and(|name| name.eq_ignore_ascii_case("vidara"))
+                                    let name = server["cyberlocker"].as_str().unwrap_or_default();
+                                    if name.eq_ignore_ascii_case("vidara") {
+                                        0u8
+                                    } else if name.eq_ignore_ascii_case("doodstream") {
+                                        1u8
+                                    } else {
+                                        2u8
+                                    }
                                 });
                                 for server in ordered {
                                     collect_next_data_embeds(server, base, 1, &mut embeds);
@@ -910,17 +915,19 @@ mod directory_tests {
                 "english":[{"cyberlocker":"VIDHIDE","result":"https://player.poseidonhd2.co/player.php?h=en"}],
                 "latino":[
                     {"cyberlocker":"VOE","result":"https://player.poseidonhd2.co/player.php?h=la"},
+                    {"cyberlocker":"doodstream","result":"https://player.poseidonhd2.co/player.php?h=dood"},
                     {"cyberlocker":"Vidara","result":"https://player.poseidonhd2.co/player.php?h=vidara"}
                 ]
             },"downloads":[{"cyberlocker":"Download","result":"https://player.poseidonhd2.co/download.php?h=dl"}]}}}}
             </script>
         "#;
         let streams = cinema_video_links(Some(Cinema::Poseidon), &base, html).unwrap();
-        assert_eq!(streams.len(), 4);
+        assert_eq!(streams.len(), 5);
         assert_eq!(streams[0]["url"], "https://player.poseidonhd2.co/player.php?h=vidara");
-        assert_eq!(streams[1]["url"], "https://player.poseidonhd2.co/player.php?h=la");
-        assert_eq!(streams[2]["url"], "https://player.poseidonhd2.co/player.php?h=en");
-        assert_eq!(streams[3], super::super::site_player(base));
+        assert_eq!(streams[1]["url"], "https://player.poseidonhd2.co/player.php?h=dood");
+        assert_eq!(streams[2]["url"], "https://player.poseidonhd2.co/player.php?h=la");
+        assert_eq!(streams[3]["url"], "https://player.poseidonhd2.co/player.php?h=en");
+        assert_eq!(streams[4], super::super::site_player(base));
     }
 
     #[test]

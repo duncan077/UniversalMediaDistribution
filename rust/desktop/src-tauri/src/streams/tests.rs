@@ -177,9 +177,19 @@ fn poseidon_web_destination_rejects_arbitrary_urls_and_non_player_paths() {
 #[test]
 fn vidara_only_uses_the_known_mirror_for_the_same_video() {
     let page = Url::parse("https://vidara.to/e/example").unwrap();
-    let mirror = "https://pioqthn.com/e/example";
-    let markup = format!("<script>var MIRROR = '{mirror}';</script>");
-    assert_eq!(hosters::vidara_mirror(&page, &Document::from(markup)).unwrap().as_str(), mirror);
+    for mirror in [
+        "https://vjobaio.com/e/example",
+        "https://pioqthn.com/e/example",
+        "https://sufgbva.com/e/example",
+    ] {
+        let markup = format!("<script>var MIRROR = '{mirror}';</script>");
+        assert_eq!(
+            hosters::vidara_mirror(&page, &Document::from(markup))
+                .unwrap()
+                .as_str(),
+            mirror
+        );
+    }
     for candidate in [
         "https://unrecognized.example/e/example",
         "https://127.0.0.1/e/example",
@@ -187,10 +197,36 @@ fn vidara_only_uses_the_known_mirror_for_the_same_video() {
         "https://sufgbva.com:8443/e/example",
         "http://sufgbva.com/e/example",
         "https://pioqthn.com/e/other",
+        "https://vjobaio.com/e/other",
     ] {
         let html = format!("<script>var MIRROR = '{candidate}';</script>");
         assert!(hosters::vidara_mirror(&page, &Document::from(html.as_str())).is_none());
     }
+}
+
+#[test]
+fn vidara_api_parser_extracts_public_hls_and_subtitles_and_rejects_private_urls() {
+    let page = Url::parse("https://vjobaio.com/e/example").unwrap();
+    assert_eq!(hosters::vidara_filecode(&page), Some("example"));
+    let body = r#"{
+        "default_sub_lang": "Spanish",
+        "filecode": "example",
+        "streaming_url": "https://cdn.example/hls/abc/master.m3u8?token=ok",
+        "subtitles": [
+            {"url": "https://cdn.example/subs/es.vtt", "lang": "es", "label": "Spanish"},
+            {"url": "http://127.0.0.1/private.vtt", "lang": "en", "label": "Blocked"}
+        ]
+    }"#;
+    let stream = parse_vidara_stream(&page, body).unwrap();
+    assert!(stream.hls && !stream.dash);
+    assert_eq!(stream.url, "https://cdn.example/hls/abc/master.m3u8?token=ok");
+    assert_eq!(stream.referer.as_deref(), Some("https://vjobaio.com/e/example"));
+    assert_eq!(stream.tracks.len(), 1);
+    assert_eq!(stream.tracks[0].language, "es");
+    assert!(stream.tracks[0].default);
+
+    let private = r#"{"streaming_url": "http://127.0.0.1/hls/master.m3u8"}"#;
+    assert!(parse_vidara_stream(&page, private).is_none());
 }
 
 #[tokio::test]
@@ -209,12 +245,16 @@ async fn poseidon_live_episode_opens_on_the_final_vidara_host() {
         .contains("vidara"));
     let wrapper = Url::parse(sources[0]["url"].as_str().unwrap()).unwrap();
     let address = provider_web_address(wrapper.clone()).await.unwrap();
-    assert!(matches!(address.host_str(), Some("pioqthn.com" | "sufgbva.com")));
+    assert!(matches!(
+        address.host_str(),
+        Some("vjobaio.com" | "pioqthn.com" | "sufgbva.com")
+    ));
     let mut browser = Some(wrapper.clone());
     let referer = crate::providers::provider_referer("poseidon-hd2");
     let result = resolve_pages(wrapper, referer, &mut browser, load_page).await;
-    if result.is_err() {
-        assert_eq!(browser, Some(address.clone()));
+    match result {
+        Ok(stream) => assert!(stream.hls && stream.url.starts_with("https://")),
+        Err(_) => assert_eq!(browser, Some(address.clone())),
     }
     let response = fetch_response(address, Duration::from_secs(10), None, None, None, RequestKind::Page)
         .await
@@ -223,6 +263,34 @@ async fn poseidon_live_episode_opens_on_the_final_vidara_host() {
         .await
         .unwrap()
         .contains("jwplayer"));
+}
+
+#[tokio::test]
+#[ignore = "consulta el reproductor público de una película de Poseidon HD2 sin Vidara"]
+async fn poseidon_live_movie_resolves_directly_through_doodstream() {
+    let site = umd_providers::Site::parse("poseidon-hd2").unwrap();
+    let mut provider = umd_providers::Provider::open(site).await.unwrap();
+    let sources = provider
+        .cinema_streams("pelicula/10016/fantasmas-de-marte", None, "1")
+        .await
+        .unwrap();
+    assert!(
+        sources[0]["label"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("doodstream"),
+        "expected doodstream first when vidara is absent, got: {:?}",
+        sources[0]
+    );
+    let wrapper = Url::parse(sources[0]["url"].as_str().unwrap()).unwrap();
+    let mut browser = Some(wrapper.clone());
+    let referer = crate::providers::provider_referer("poseidon-hd2");
+    let stream = resolve_pages(wrapper, referer, &mut browser, load_page)
+        .await
+        .unwrap();
+    assert!(!stream.hls && stream.url.starts_with("https://"));
+    assert!(stream.referer.is_some());
 }
 
 #[tokio::test]

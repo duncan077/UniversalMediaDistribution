@@ -645,6 +645,11 @@ async fn load_page(url: Url, parent: Url) -> CommandResult<Page> {
             return Ok(Page::Media(stream));
         }
     }
+    if let Some(filecode) = hosters::vidara_filecode(&url) {
+        if let Some(stream) = vidara_stream(&url, filecode).await {
+            return Ok(Page::Media(stream));
+        }
+    }
     if let Some(playlist) = zilla_playlist(&url) {
         let mut stream = zilla_stream(playlist, |target, probe| {
             fetch(target, Duration::from_secs(10), Some(&url), probe)
@@ -700,6 +705,80 @@ async fn loadx(page: &Url, endpoint: Url) -> Option<Stream> {
     let body = bounded_text(response, 1024 * 1024).await.ok()?;
     let data: Value = serde_json::from_str(&body).ok()?;
     declared::stream(page, data["videoSource"].as_str()?, "")
+}
+
+async fn vidara_stream(page: &Url, filecode: &str) -> Option<Stream> {
+    let endpoint = page.join("/api/stream").ok()?;
+    if endpoint.origin() != page.origin() || !web_url(&endpoint) {
+        return None;
+    }
+    let client = PUBLIC_CLIENT.as_ref().ok()?;
+    let origin = page.origin().ascii_serialization();
+    let payload = serde_json::json!({ "filecode": filecode }).to_string();
+    let response = client
+        .post(endpoint)
+        .timeout(Duration::from_secs(12))
+        .header(header::ACCEPT, "application/json")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ORIGIN, origin)
+        .header(header::REFERER, page.as_str())
+        .body(payload)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = bounded_text(response, 128 * 1024).await.ok()?;
+    parse_vidara_stream(page, &body)
+}
+
+fn parse_vidara_stream(page: &Url, body: &str) -> Option<Stream> {
+    let data: Value = serde_json::from_str(body).ok()?;
+    let streaming_url = data["streaming_url"].as_str()?;
+    let mut stream = declared::stream(page, streaming_url, "application/vnd.apple.mpegurl")?;
+    let default_lang = data["default_sub_lang"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(tracks) = data["subtitles"].as_array() {
+        for track in tracks.iter().take(50) {
+            let Some(src) = track["url"]
+                .as_str()
+                .or_else(|| track["file"].as_str())
+                .and_then(|raw| declared::address(page, raw, "media"))
+            else {
+                continue;
+            };
+            let lang = track["lang"]
+                .as_str()
+                .or_else(|| track["language"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 80)
+                .unwrap_or("und")
+                .to_ascii_lowercase();
+            let label = track["label"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&lang)
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let default = track["default"] == true
+                || (!default_lang.is_empty()
+                    && (lang == default_lang || label.to_ascii_lowercase() == default_lang));
+            stream.tracks.push(Subtitle {
+                url: src.into(),
+                language: lang,
+                label,
+                default,
+            });
+        }
+    }
+    stream.referer = Some(page.to_string());
+    Some(stream)
 }
 
 async fn resolve_pages(

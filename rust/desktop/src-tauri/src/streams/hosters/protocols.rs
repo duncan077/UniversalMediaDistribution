@@ -14,6 +14,7 @@ const DOOD: &[&str] = &[
     "d0000d.com",
     "playmogo.com",
     "dsvplay.com",
+    "my3cloud.com",
 ];
 pub(in crate::streams) const NUPLOAD: &[&str] = &["nupload.top", "nupload.me", "nupload.my"];
 

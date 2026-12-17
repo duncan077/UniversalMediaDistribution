@@ -391,7 +391,14 @@ impl Provider {
             .await
         {
             Ok(v) => v,
-            Err(e) if e.kind == "parse_or_storage_error" => return Ok(vec![web]),
+            Err(e)
+                if matches!(
+                    e.kind,
+                    "parse_or_storage_error" | "not_found" | "challenge_or_access_denied"
+                ) =>
+            {
+                return Ok(vec![web]);
+            }
             Err(e) => return Err(e),
         };
         let body = stream_body(&v);
@@ -616,4 +623,41 @@ fn upgrades_links_from_old_framex_sites_and_keeps_the_player_route() {
     ] {
         assert!(canonical_framex_embed_url(&Url::parse(url).unwrap()).is_none());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn framex_falls_back_to_embed_when_stream_api_returns_403() {
+    let base = Url::parse(Site::Framex.base()).unwrap();
+    let mut provider = Provider::new(Site::Framex, base, Client::new(), Duration::ZERO);
+    provider.set_external_fetcher(Arc::new(|req| {
+        Box::pin(async move {
+            Ok(ExternalPage {
+                bytes: br#"{"success":false,"error":"forbidden"}"#.to_vec(),
+                final_url: req.url,
+                status: 403,
+                retry_after: None,
+            })
+        })
+    }));
+    let choices = provider.framex_streams("movie/550", None, 1).await.unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["url"], "https://framextv.fun/embed/movie/550");
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "consulta el extractor público en vivo de FramexTV"]
+async fn framex_live_stream_returns_playable_hls() {
+    let mut provider = Provider::open(Site::Framex).await.unwrap();
+    let movie = provider.framex_streams("movie/550", None, 1).await.unwrap();
+    assert!(
+        movie.iter().any(|s| s["hls"] == true),
+        "expected direct HLS source from FramexTV movie stream, got: {movie:?}"
+    );
+    let tv = provider.framex_streams("tv/1399", Some(1), 1).await.unwrap();
+    assert!(
+        tv.iter().any(|s| s["hls"] == true),
+        "expected direct HLS source from FramexTV tv stream, got: {tv:?}"
+    );
 }

@@ -376,12 +376,12 @@ impl Provider {
         for _ in 0..6 {
             self.wait_request().await?;
             let same_origin = current.origin() == self.base.origin();
-            let site_origin = if self.site == Site::Framex
+            let framex_api = self.site == Site::Framex
                 && self
                     .base
                     .host_str()
-                    .is_some_and(framex::is_framex_api_host)
-            {
+                    .is_some_and(framex::is_framex_api_host);
+            let site_origin = if framex_api {
                 FRAMEX_WEB_BASE.trim_end_matches('/').into()
             } else {
                 self.base.origin().ascii_serialization()
@@ -395,6 +395,12 @@ impl Provider {
             // Origin header to an unrelated cross-origin redirect target.
             if self.site != Site::Cinema(Cinema::TioPlus) && same_origin {
                 request = request.header("origin", site_origin);
+            }
+            if framex_api && same_origin {
+                request = request
+                    .header("sec-fetch-mode", "cors")
+                    .header("sec-fetch-site", "same-site")
+                    .header("sec-fetch-dest", "empty");
             }
             let res = request.send().await.map_err(|_| Failure::new("network"))?;
             if !res.status().is_redirection() {

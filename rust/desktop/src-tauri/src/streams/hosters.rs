@@ -26,6 +26,7 @@ const VOE: &[&str] = &[
     "jessicayeahcatch.com",
     "juliewomanwish.com",
     "caseyseemavoid.com",
+    "allisonargueworker.com",
 ];
 const PACKED_HOSTS: &[&str] = &[
     "filemoon.sx",
@@ -47,6 +48,7 @@ const PACKED_HOSTS: &[&str] = &[
     "vidhidepro.com",
     "vidhideplus.com",
     "vidhidevip.com",
+    "filelions.to",
     "callistanise.com",
     "streamsb.net",
     "sbembed.com",
@@ -140,7 +142,15 @@ pub(super) fn vidara_primary(url: &Url) -> bool {
 }
 
 fn vidara_mirror_player(url: &Url) -> bool {
-    vidara_embed(url, "pioqthn.com") || vidara_embed(url, "sufgbva.com")
+    vidara_embed(url, "vjobaio.com")
+        || vidara_embed(url, "pioqthn.com")
+        || vidara_embed(url, "sufgbva.com")
+}
+
+pub(super) fn vidara_filecode(url: &Url) -> Option<&str> {
+    vidara_mirror_player(url)
+        .then(|| url.path().strip_prefix("/e/"))
+        .flatten()
 }
 
 pub(super) fn vidara_mirror_target(page: &Url, next: &Url) -> bool {
