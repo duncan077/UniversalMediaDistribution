@@ -22,9 +22,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if maintenance::run(&directory, &args)? {
         return Ok(());
     }
-    if directory.join("server.db").try_exists()? && !directory.join("catalog.db").try_exists()? {
-        return Err("Este directorio contiene un servidor .NET. Usá --migrate-dotnet ORIGEN DESTINO y arrancá Rust en el destino.".into());
-    }
     std::fs::create_dir_all(&directory)?;
     let _running = maintenance::service_lock(&directory)?;
     let catalog = CatalogStore::open(directory.join("catalog.db"))?;

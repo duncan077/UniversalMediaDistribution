@@ -51,6 +51,67 @@ fn copy_ref(
     }
 }
 
+fn sanitize_provider_units(value: &Value) -> Option<Map<String, Value>> {
+    let map = value.as_object()?;
+    let mut out = Map::new();
+    for (site, units) in map {
+        if site.len() > 64 || !provider_reference(site) || site.contains('/') {
+            continue;
+        }
+        let Some(arr) = units.as_array() else {
+            continue;
+        };
+        let mut seen = HashSet::new();
+        let mut clean = Vec::new();
+        for entry in arr.iter().take(20_000) {
+            let Some(raw) = entry.as_str() else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || trimmed.chars().any(char::is_control)
+            {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                clean.push(Value::String(trimmed.to_owned()));
+            }
+        }
+        if !clean.is_empty() {
+            out.insert(site.clone(), Value::Array(clean));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn chapter_display_numbers(metadata: &BTreeMap<String, Value>) -> Vec<Value> {
+    let Some(units) = metadata.get("units").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for unit in units.iter().take(20_000) {
+        if unit["kind"].as_str() != Some("chapter") {
+            continue;
+        }
+        let Some(raw) = unit["displayNumber"].as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed.chars().any(char::is_control)
+        {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(Value::String(trimmed.to_owned()));
+        }
+    }
+    out
+}
+
 fn children(object: &Map<String, Value>, target: &mut Map<String, Value>, key: &str, kind: &str) {
     if let Some(arr) = object.get(key).and_then(Value::as_array) {
         let clean: Vec<_> = arr
@@ -106,6 +167,9 @@ fn project(obj: &Map<String, Value>, kind: &str) -> Map<String, Value> {
             ("seasons", "season"),
         ] {
             children(obj, &mut out, k, t);
+        }
+        if let Some(provider_units) = obj.get("providerUnits").and_then(sanitize_provider_units) {
+            out.insert("providerUnits".into(), Value::Object(provider_units));
         }
     }
     if matches!(kind, "item" | "season") {
@@ -171,6 +235,14 @@ fn entry_key(key: &str, value: &Value) -> Vec<String> {
         .collect()
 }
 pub(crate) fn overlay(key: &str, old: &mut Value, new: Value) {
+    if key == "providerUnits" {
+        if let (Value::Object(a), Value::Object(b)) = (&mut *old, &new) {
+            for (k, v) in b {
+                a.insert(k.clone(), v.clone());
+            }
+            return;
+        }
+    }
     match (old, new) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
@@ -216,6 +288,100 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS rust_crawl_bindings(provider TEXT NOT NULL, external TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES rust_catalog(id) ON DELETE CASCADE, PRIMARY KEY(provider,external));
          CREATE INDEX IF NOT EXISTS rust_crawl_bindings_provider_title ON rust_crawl_bindings(provider COLLATE NOCASE,item_id,external);",
+    )?;
+    backfill_single_provider_units(db)?;
+    Ok(())
+}
+
+/// One-shot migration for existing libraries created before per-provider chapter
+/// tracking (`providerUnits`): if a book has chapters and is linked to exactly
+/// one active provider, attribute its current chapters to that provider.
+/// Multi-provider books are intentionally left untouched so chapters are never
+/// misattributed; they are populated on the next scrape/refresh and stay fully
+/// accessible via the "Todos" selector option.
+pub(crate) fn backfill_single_provider_units(db: &rusqlite::Connection) -> Result<()> {
+    const SETTING: &str = "book_provider_units_backfilled_v1";
+    let already_done: Option<String> = db
+        .query_row(
+            "SELECT value FROM rust_settings WHERE key=?1",
+            [SETTING],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if already_done.is_some() {
+        return Ok(());
+    }
+
+    let mut select_books = db.prepare(
+        "SELECT id, payload FROM rust_catalog WHERE LOWER(media_type)='book'",
+    )?;
+    let books = select_books
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut select_bindings =
+        db.prepare("SELECT provider FROM rust_crawl_bindings WHERE item_id=?1")?;
+    let mut update_payload = db.prepare("UPDATE rust_catalog SET payload=?1 WHERE id=?2")?;
+
+    for (id, payload_str) in books {
+        if !payload_str.contains("\"units\"") || payload_str.contains("\"providerUnits\"") {
+            continue;
+        }
+        let Ok(mut item) = serde_json::from_str::<CatalogItem>(&payload_str) else {
+            continue;
+        };
+        if item.metadata.contains_key("providerUnits") {
+            continue;
+        }
+        let chapters = chapter_display_numbers(&item.metadata);
+        if chapters.is_empty() {
+            continue;
+        }
+
+        let mut providers: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_provider = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || trimmed.contains('/')
+                || !provider_reference(trimmed)
+                || trimmed.eq_ignore_ascii_case("capibaratraductor")
+            {
+                return;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                providers.push(trimmed.to_owned());
+            }
+        };
+
+        if let Some(online) = item.metadata.get("onlineProviders").and_then(Value::as_object) {
+            for (site, external) in online {
+                if external.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    push_provider(site);
+                }
+            }
+        }
+        let bound = select_bindings
+            .query_map([&id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for site in bound {
+            push_provider(&site);
+        }
+
+        if providers.len() == 1 {
+            let mut map = Map::new();
+            map.insert(providers.remove(0), Value::Array(chapters));
+            item.metadata
+                .insert("providerUnits".into(), Value::Object(map));
+            let encoded = serde_json::to_string(&item)?;
+            update_payload.execute(params![encoded, id])?;
+        }
+    }
+
+    db.execute(
+        "INSERT OR REPLACE INTO rust_settings(key, value) VALUES(?1, '1')",
+        [SETTING],
     )?;
     Ok(())
 }
@@ -670,6 +836,26 @@ impl CatalogStore {
         additional: &[(String, String)],
     ) -> Result<(CatalogItem, bool)> {
         let mut item = catalog_metadata_only(incoming);
+        if item.media_type.eq_ignore_ascii_case("book")
+            && additional.is_empty()
+            && provider.len() <= 64
+            && provider_reference(provider)
+            && !provider.contains('/')
+        {
+            let chapters = chapter_display_numbers(&item.metadata);
+            if !chapters.is_empty() {
+                let entry = item
+                    .metadata
+                    .entry("providerUnits".into())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(Map::new());
+                }
+                if let Some(map) = entry.as_object_mut() {
+                    map.insert(provider.to_owned(), Value::Array(chapters));
+                }
+            }
+        }
         if linked {
             item.metadata.insert(
                 "onlineProviders".into(),
@@ -723,6 +909,16 @@ impl CatalogStore {
                         {
                             if links.get(provider).and_then(Value::as_str) == Some(external) {
                                 links.remove(provider);
+                                if let Some(units_by_provider) = old
+                                    .metadata
+                                    .get_mut("providerUnits")
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    units_by_provider.remove(provider);
+                                    if units_by_provider.is_empty() {
+                                        old.metadata.remove("providerUnits");
+                                    }
+                                }
                                 Self::import_into(&tx, &CatalogDocument::new(vec![old]), false)?;
                             }
                         }
@@ -1227,5 +1423,197 @@ mod tests {
             "https://cdn.example.org/hero.webp"
         );
         assert_eq!(merged2.metadata["units"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn book_provider_units_track_per_provider_chapters_replace_on_refresh_and_stay_out_of_summaries()
+    {
+        let store = CatalogStore::in_memory().unwrap();
+        let make = |chapters: &[&str]| -> CatalogItem {
+            let units: Vec<_> = chapters
+                .iter()
+                .enumerate()
+                .map(|(i, n)| json!({"kind": "chapter", "displayNumber": n, "sortOrder": i}))
+                .collect();
+            serde_json::from_value(json!({
+                "name": "Heroe, regresa",
+                "mediaType": "book",
+                "subtype": "manga",
+                "units": units
+            }))
+            .unwrap()
+        };
+
+        assert!(store
+            .merge_scraped("olympusxyz", "hero-returns", make(&["1", "2", "3"]))
+            .unwrap());
+        assert!(store
+            .merge_scraped("manhwaweb", "hero-returns", make(&["1", "2", "3", "4", "5"]))
+            .unwrap());
+
+        let page = store
+            .page(&crate::CatalogQuery {
+                filters: crate::CatalogFilters {
+                    summary: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert!(
+            !page.page.document.items[0]
+                .metadata
+                .contains_key("providerUnits"),
+            "catalog summaries must omit providerUnits"
+        );
+
+        let id = page.page.document.items[0].id().unwrap();
+        let full = store.item(id).unwrap().unwrap().items.remove(0);
+        assert_eq!(full.metadata["providerUnits"]["olympusxyz"], json!(["1", "2", "3"]));
+        assert_eq!(
+            full.metadata["providerUnits"]["manhwaweb"],
+            json!(["1", "2", "3", "4", "5"])
+        );
+
+        // Refreshing one provider with fewer chapters replaces only that provider's list.
+        assert!(store
+            .merge_scraped("olympusxyz", "hero-returns", make(&["1", "2"]))
+            .unwrap());
+        let refreshed = store.item(id).unwrap().unwrap().items.remove(0);
+        assert_eq!(refreshed.metadata["providerUnits"]["olympusxyz"], json!(["1", "2"]));
+        assert_eq!(
+            refreshed.metadata["providerUnits"]["manhwaweb"],
+            json!(["1", "2", "3", "4", "5"])
+        );
+
+        // Server-to-client merge preserves providerUnits.
+        let client = CatalogStore::in_memory().unwrap();
+        let public_bytes = store.encode_public_item(id, 1 << 20).unwrap().unwrap();
+        let public_doc = CatalogDocument::parse(&public_bytes).unwrap();
+        let (synced, _) = client
+            .merge_remote_item(id, public_doc.items[0].clone())
+            .unwrap();
+        assert_eq!(synced.metadata["providerUnits"]["olympusxyz"], json!(["1", "2"]));
+        assert_eq!(
+            synced.metadata["providerUnits"]["manhwaweb"],
+            json!(["1", "2", "3", "4", "5"])
+        );
+
+        // Deleting a chapter strips it from providerUnits as well.
+        let deleted = client
+            .delete_unit(&crate::ProgressTarget {
+                item_id: id,
+                unit_kind: Some("chapter".into()),
+                display_number: Some("2".into()),
+                season_number: None,
+            })
+            .unwrap();
+        assert_eq!(deleted.metadata["providerUnits"]["olympusxyz"], json!(["1"]));
+        assert_eq!(
+            deleted.metadata["providerUnits"]["manhwaweb"],
+            json!(["1", "3", "4", "5"])
+        );
+    }
+
+    #[test]
+    fn backfill_single_provider_units_migrates_only_single_provider_books_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.umddb");
+        let single_online_id = Uuid::new_v4();
+        let single_bound_id = Uuid::new_v4();
+        let multi_id = Uuid::new_v4();
+        {
+            let store = CatalogStore::open(&path).unwrap();
+            let items: Vec<CatalogItem> = vec![
+                serde_json::from_value(json!({
+                    "syncId": single_online_id,
+                    "name": "Solo Online",
+                    "mediaType": "book",
+                    "subtype": "manga",
+                    "onlineProviders": {"olympusxyz": "solo-online"},
+                    "units": [
+                        {"kind": "chapter", "displayNumber": "1"},
+                        {"kind": "chapter", "displayNumber": "2"}
+                    ]
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "syncId": single_bound_id,
+                    "name": "Solo Binding",
+                    "mediaType": "book",
+                    "subtype": "manga",
+                    "units": [
+                        {"kind": "chapter", "displayNumber": "10"}
+                    ]
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "syncId": multi_id,
+                    "name": "Dos Proveedores",
+                    "mediaType": "book",
+                    "subtype": "manga",
+                    "onlineProviders": {
+                        "olympusxyz": "dos-a",
+                        "manhwaweb": "dos-b"
+                    },
+                    "units": [
+                        {"kind": "chapter", "displayNumber": "1"},
+                        {"kind": "chapter", "displayNumber": "2"}
+                    ]
+                }))
+                .unwrap(),
+            ];
+            store.import(&CatalogDocument::new(items), false).unwrap();
+            // Simulate a database written before the backfill migration existed.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO rust_crawl_bindings(provider, external, item_id) VALUES('manhwaweb', 'solo-binding', ?1)",
+                [single_bound_id.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM rust_settings WHERE key='book_provider_units_backfilled_v1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let reopened = CatalogStore::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .setting("book_provider_units_backfilled_v1")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        let single_online = reopened
+            .item(single_online_id)
+            .unwrap()
+            .unwrap()
+            .items
+            .remove(0);
+        assert_eq!(
+            single_online.metadata["providerUnits"]["olympusxyz"],
+            json!(["1", "2"])
+        );
+
+        let single_bound = reopened
+            .item(single_bound_id)
+            .unwrap()
+            .unwrap()
+            .items
+            .remove(0);
+        assert_eq!(
+            single_bound.metadata["providerUnits"]["manhwaweb"],
+            json!(["10"])
+        );
+
+        let multi = reopened.item(multi_id).unwrap().unwrap().items.remove(0);
+        assert!(
+            !multi.metadata.contains_key("providerUnits"),
+            "multi-provider books must not guess providerUnits"
+        );
     }
 }

@@ -24,6 +24,13 @@ import {isPageActive} from "./router";
 import {catalogGroup} from "./catalog-types";
 import {bindDevicePlayback, receivingTitle, type IncomingPlayback, type VideoReference} from "./device-playback";
 import {automaticSubtitle, manualSubtitle, preferredSubtitleLanguage, subtitleLanguageKey, trackLanguage, type SubtitleSelection} from "./subtitle-language";
+import {
+  ALL_BOOK_PROVIDERS,
+  buildBookProviders,
+  filterEntriesForBookProvider,
+  selectBookProvider,
+  type BookProviderSummary,
+} from "./book-providers";
 
 export interface Target { itemId: string; unitKind: string | null; displayNumber: string | null; seasonNumber: number | null }
 export interface OpenedMedia { streaming?:boolean; kind: "audio" | "video" | "pdf" | "images" | "epub"; paths: string[] }
@@ -48,6 +55,7 @@ interface Entry {
 type PlaybackEntry = Pick<Entry,"label" | "transfer" | "incoming" | "providerLinks"> & {target:Target | null};
 export interface PlayableItem {
   onlineProviders?: Record<string, string>;
+  providerUnits?: Record<string, string[]>;
   subtype?: string;
   syncId: string;
   name: string;
@@ -76,6 +84,8 @@ export interface EntryListView {
   descending?: boolean;
   search?: string;
   limit?: number;
+  provider?: string;
+  providerAuto?: boolean;
 }
 export interface ChapterNav {
   hasPrev: boolean;
@@ -104,6 +114,8 @@ const PROVIDERS: [string, string][] = [
   ["seriesflix", "Seriesflix"],
 ];
 const READER_PROVIDERS = new Set(["manhwaweb", "olympusxyz", "leercapitulo", "zonatmo", "uchuujinmangas"]);
+const PROVIDER_NAMES = new Map<string, string>(PROVIDERS);
+const VIDEO_ONLY_PROVIDERS = new Set(PROVIDERS.map(([id]) => id).filter(id => !READER_PROVIDERS.has(id)));
 
 function bookArchive(url: string, mime: unknown): "cbr" | "cbz" | "epub" | null {
   const type = typeof mime === "string" ? mime.split(";")[0].trim().toLowerCase() : "";
@@ -388,6 +400,31 @@ export function contentControls(
   const torrentServer = options.torrentServer && item.mediaType.toLowerCase() === "movie"
     && getProfilePref(profileId, "torrent-private") !== "on"
     ? options.torrentServer : undefined;
+  const bookProviders: BookProviderSummary[] = isBook
+    ? buildBookProviders({
+        entries: available,
+        onlineProviders: item.onlineProviders,
+        providerUnits: item.providerUnits,
+        knownNames: PROVIDER_NAMES,
+        providerOrder: PROVIDERS.map(([id]) => id),
+        preferredOrder: profileId ? preferredProvidersForProfile(profileId) : [],
+        isEnabled: id => providerEnabled(profileId, id),
+        isBookProvider: id => !VIDEO_ONLY_PROVIDERS.has(id),
+      })
+    : [];
+  const initialProvider = selectBookProvider(bookProviders, listView.provider, listView.providerAuto ?? true);
+  let selectedProvider: string | undefined = initialProvider.id;
+  let selectedProviderAuto = initialProvider.auto;
+  const concreteSelectedProvider = (): string | undefined =>
+    selectedProvider && selectedProvider !== ALL_BOOK_PROVIDERS ? selectedProvider : undefined;
+  const activeBookProvider = () => {
+    const id = concreteSelectedProvider();
+    return id ? bookProviders.find(p => p.id === id) : undefined;
+  };
+  const activeEntries = (): Entry[] =>
+    isBook && concreteSelectedProvider()
+      ? filterEntriesForBookProvider(available, activeBookProvider())
+      : available;
 
   // Header row (Avalonia-style: heading + count + order toggle + mark-all-seen + local file tools)
   const headerBar = node("div", undefined, "entries-header");
@@ -433,6 +470,13 @@ export function contentControls(
 
   headerBar.append(titleGroup, filterInput, headerActions);
   section.append(headerBar);
+
+  // Provider pill selector for books/manga (shows chapters only for the active provider & flags the latest)
+  const providerBar = node("div", undefined, "provider-bar");
+  providerBar.setAttribute("role", "group");
+  providerBar.setAttribute("aria-label", ui("Proveedor de capítulos"));
+  providerBar.hidden = bookProviders.length === 0;
+  section.append(providerBar);
 
   if (hideDocPicker) {
     const hint = node("p", ui("Para abrir un libro en este televisor, elegí una fuente del catálogo o un archivo de Descargas."), "muted");
@@ -496,33 +540,43 @@ export function contentControls(
   }
 
   function bestDefaultEntry(): Entry {
+    const pool = activeEntries();
+    const list = pool.length ? pool : available;
     if (highlightUnit) {
-      const found = available.find(e => samePartyUnit(e.target, highlightUnit));
+      const found = list.find(e => samePartyUnit(e.target, highlightUnit));
       if (found) return found;
     }
     let latestInProgress: { entry: Entry; ts: number } | null = null;
-    let highestCompletedIdx = -1;
-    for (const entry of available) {
+    let highestCompletedPos = -1;
+    for (let pos = 0; pos < list.length; pos++) {
+      const entry = list[pos];
       const p = progressMap.get(entry.index);
       if (!p) continue;
       if (!p.isCompleted && p.position > 0) {
         const ts = p.updatedAt ? Date.parse(p.updatedAt) || 0 : 0;
         if (!latestInProgress || ts >= latestInProgress.ts) latestInProgress = { entry, ts };
       } else if (p.isCompleted) {
-        highestCompletedIdx = Math.max(highestCompletedIdx, entry.index);
+        highestCompletedPos = pos;
       }
     }
     if (latestInProgress) return latestInProgress.entry;
-    if (highestCompletedIdx >= 0 && highestCompletedIdx + 1 < available.length) {
-      return available[highestCompletedIdx + 1];
+    if (highestCompletedPos >= 0 && highestCompletedPos + 1 < list.length) {
+      return list[highestCompletedPos + 1];
     }
-    return available[0];
+    return list[0];
   }
 
   // Primary launcher for an entry (used both by the entry card and by prev/next chapter navigation & hero CTA!)
   function primaryProviderFor(entry: Entry): { id: string; name: string; reader: boolean } | null {
     const number = entry.target.displayNumber;
     if (!number) return null;
+    const chosen = concreteSelectedProvider();
+    if (isBook && chosen && entry.target.unitKind === "chapter" && enabledLinks.has(chosen)) {
+      const reader = READER_PROVIDERS.has(chosen);
+      if (!reader || illustrated) {
+        return { id: chosen, name: PROVIDER_NAMES.get(chosen) ?? chosen, reader };
+      }
+    }
     for (const [id, name] of PROVIDERS) {
       if (!enabledLinks.has(id)) continue;
       const reader = READER_PROVIDERS.has(id);
@@ -594,17 +648,23 @@ export function contentControls(
     const prov = primaryProviderFor(entry);
     const number = entry.target.displayNumber;
     if (illustrated && entry.target.unitKind === "chapter" && number) {
-      const candidates = [...new Set([
-        preferred,
-        ...PROVIDERS.filter(([id]) => READER_PROVIDERS.has(id) && enabledLinks.has(id)).map(([id]) => id),
-        capibaraLinked ? "capibaratraductor" : undefined,
-      ])].filter((id): id is string => !!id && providerEnabled(profileId, id));
+      const chosen = concreteSelectedProvider();
+      const preferredSite = preferred ?? chosen;
+      const scopedToSelected = !preferred && !!chosen && activeBookProvider()?.knownChapters !== null;
+      const candidates = (scopedToSelected
+        ? [chosen]
+        : [...new Set([
+            preferredSite,
+            ...PROVIDERS.filter(([id]) => READER_PROVIDERS.has(id) && enabledLinks.has(id)).map(([id]) => id),
+            capibaraLinked ? "capibaratraductor" : undefined,
+          ])])
+        .filter((id): id is string => !!id && providerEnabled(profileId, id));
       const args = {id: item.syncId, number, season: entry.target.seasonNumber};
       const read = async (site: string, raw: string[]) => {
         const urls = raw.map(remoteUrl).filter((url): url is string => url !== null);
         if (!urls.length || !isAlive()) return false;
         listStatus.textContent = "";
-        await play(entry, "images", urls, report, false, undefined, makeChapterNav(entry, preferred ?? site));
+        await play(entry, "images", urls, report, false, undefined, makeChapterNav(entry, preferredSite ?? site));
         return true;
       };
       listStatus.textContent = ui("Abriendo {0}…", entry.unitHeading);
@@ -743,16 +803,19 @@ export function contentControls(
   }
 
   function makeChapterNav(entry: Entry, preferred?: string): ChapterNav | undefined {
-    if (entry.index < 0 || available.length <= 1) return undefined;
-    const prevEntry = entry.index > 0 ? available[entry.index - 1] : null;
-    const nextEntry = entry.index + 1 < available.length ? available[entry.index + 1] : null;
+    const pool = activeEntries();
+    const pos = pool.findIndex(e => e.index === entry.index);
+    if (pos < 0 || pool.length <= 1) return undefined;
+    const prevEntry = pos > 0 ? pool[pos - 1] : null;
+    const nextEntry = pos + 1 < pool.length ? pool[pos + 1] : null;
+    const targetProvider = preferred ?? concreteSelectedProvider();
     return {
       hasPrev: !!prevEntry,
       hasNext: !!nextEntry,
       prevLabel: prevEntry ? prevEntry.unitHeading : "",
       nextLabel: nextEntry ? nextEntry.unitHeading : "",
-      openPrev: () => { if (prevEntry) void openEntryQuick(prevEntry, preferred); },
-      openNext: () => { if (nextEntry) void openEntryQuick(nextEntry, preferred).then(opened => {
+      openPrev: () => { if (prevEntry) void openEntryQuick(prevEntry, targetProvider); },
+      openNext: () => { if (nextEntry) void openEntryQuick(nextEntry, targetProvider).then(opened => {
         if (!opened && isAlive()) report(ui("No se encontraron proveedores para esta unidad."), true);
       }); },
     };
@@ -760,11 +823,13 @@ export function contentControls(
 
   function updateContinueCta() {
     if (!options.onContinueReady) return;
-    if (!available.length) {
+    const pool = activeEntries();
+    if (!pool.length) {
       options.onContinueReady(null);
       return;
     }
     const targetEntry = bestDefaultEntry();
+    const targetPos = pool.findIndex(e => e.index === targetEntry.index);
     const p = progressMap.get(targetEntry.index);
     let label: string;
     if (p && !p.isCompleted && p.position > 0) {
@@ -772,7 +837,7 @@ export function contentControls(
       label = hasUnits
         ? ui("Continuar · {0} · {1}", targetEntry.unitHeading, detail)
         : ui("Continuar · {0}", detail);
-    } else if (hasUnits && progressMap.size > 0 && targetEntry.index > 0) {
+    } else if (hasUnits && progressMap.size > 0 && targetPos > 0) {
       label = ui("Siguiente · {0}", targetEntry.unitHeading);
     } else if (hasUnits) {
       label = isBook
@@ -793,7 +858,7 @@ export function contentControls(
           renderSeasons();
           renderEntries();
         }
-        void openEntryQuick(targetEntry).then(opened => {
+        void openEntryQuick(targetEntry, concreteSelectedProvider()).then(opened => {
           if (!opened) {
             const card = listHost.querySelector<HTMLElement>(`[data-entry-index="${targetEntry.index}"]`);
             if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -805,7 +870,7 @@ export function contentControls(
   }
 
   function filteredEntries(): Entry[] {
-    let list = available;
+    let list = activeEntries();
     if (selectedSeason !== "all") {
       list = list.filter(e => e.seasonNumber === selectedSeason);
     }
@@ -817,6 +882,74 @@ export function contentControls(
       );
     }
     return descending ? [...list].reverse() : list;
+  }
+
+  function renderProviders() {
+    providerBar.replaceChildren();
+    if (!bookProviders.length) {
+      providerBar.hidden = true;
+      return;
+    }
+    providerBar.hidden = false;
+    providerBar.append(node("span", ui("Proveedor"), "provider-bar-label"));
+    const chips = node("div", undefined, "provider-bar-chips");
+    const totalChapters = available.filter(
+      e => e.target.unitKind === "chapter" && e.target.seasonNumber === null,
+    ).length;
+    const allActive = selectedProvider === ALL_BOOK_PROVIDERS;
+    const allBtn = node("button", undefined, "provider-chip" + (allActive ? " active" : ""));
+    allBtn.type = "button";
+    allBtn.dataset.providerId = ALL_BOOK_PROVIDERS;
+    allBtn.setAttribute("aria-pressed", String(allActive));
+    allBtn.append(node("span", ui("Todos"), "provider-chip-name"));
+    if (totalChapters > 0) {
+      allBtn.append(node("span", ui("{0} caps", totalChapters), "provider-chip-count"));
+    }
+    allBtn.onclick = () => {
+      if (selectedProvider === ALL_BOOK_PROVIDERS) return;
+      selectedProvider = ALL_BOOK_PROVIDERS;
+      selectedProviderAuto = false;
+      visibleLimit = 80;
+      renderProviders();
+      renderEntries();
+      updateContinueCta();
+    };
+    chips.append(allBtn);
+    for (const provider of bookProviders) {
+      const active = selectedProvider === provider.id;
+      const btn = node(
+        "button",
+        undefined,
+        "provider-chip" + (active ? " active" : "") + (provider.isLatest ? " is-latest" : ""),
+      );
+      btn.type = "button";
+      btn.dataset.providerId = provider.id;
+      btn.setAttribute("aria-pressed", String(active));
+      btn.append(node("span", provider.name, "provider-chip-name"));
+      if (provider.latestDisplay !== null) {
+        if (provider.isLatest) {
+          const badge = node("span", undefined, "provider-chip-badge is-latest");
+          badge.append(node("span", "●", "provider-latest-dot"), document.createTextNode(ui("Último") + " · " + ui("Cap. {0}", provider.latestDisplay)));
+          btn.append(badge);
+        } else {
+          btn.append(node("span", ui("Cap. {0}", provider.latestDisplay), "provider-chip-badge"));
+        }
+      }
+      if (provider.count !== null) {
+        btn.append(node("span", ui("{0} caps", provider.count), "provider-chip-count"));
+      }
+      btn.onclick = () => {
+        if (selectedProvider === provider.id) return;
+        selectedProvider = provider.id;
+        selectedProviderAuto = false;
+        visibleLimit = 80;
+        renderProviders();
+        renderEntries();
+        updateContinueCta();
+      };
+      chips.append(btn);
+    }
+    providerBar.append(chips);
   }
 
   function updateToggleAllLabel() {
@@ -953,8 +1086,10 @@ export function contentControls(
     let discovery = 0;
 
     // 1. Online providers (manga readers + video providers)
+    const chosenProvider = concreteSelectedProvider();
     for (const [provider, name] of PROVIDERS) {
       if (!number || !enabledLinks.has(provider)) continue;
+      if (isBook && chosenProvider && entry.target.unitKind === "chapter" && provider !== chosenProvider) continue;
       const reader = READER_PROVIDERS.has(provider);
       if (reader && !illustrated) continue;
       if (entry.target.unitKind !== (reader ? "chapter" : "episode")) continue;
@@ -1278,7 +1413,11 @@ export function contentControls(
       seenBtn.disabled = true;
       seenBtn.dataset.saving = "";
       try {
-        const scope = nextCompleted && entry.target.unitKind ? available.filter(e => e.index <= entry.index && e.target.unitKind === entry.target.unitKind && !progressMap.get(e.index)?.isCompleted) : [entry];
+        const currentPool = activeEntries();
+        const entryPos = currentPool.findIndex(e => e.index === entry.index);
+        const scope = nextCompleted && entry.target.unitKind && entryPos >= 0
+          ? currentPool.slice(0, entryPos + 1).filter(e => e.target.unitKind === entry.target.unitKind && !progressMap.get(e.index)?.isCompleted)
+          : [entry];
         const batch = scope.map(e => ({ target:e.target, position:nextCompleted ? Math.max(1,progressMap.get(e.index)?.position || 1) : 0, kind, completed:nextCompleted }));
         await invokeProfile("save_progress_batch", { entries:batch });
         scope.forEach((e,i) => progressMap.set(e.index, {position:batch[i].position, positionKind:kind, isCompleted:nextCompleted, updatedAt:new Date().toISOString()}));
@@ -1371,12 +1510,24 @@ export function contentControls(
   }
 
   function renderEntries() {
-    Object.assign(listView, {season:selectedSeason, descending, search:searchFilter, limit:visibleLimit});
+    Object.assign(listView, {
+      season: selectedSeason,
+      descending,
+      search: searchFilter,
+      limit: visibleLimit,
+      provider: selectedProvider,
+      providerAuto: selectedProviderAuto,
+    });
+    const scopedCount = activeEntries().length;
+    countBadge.textContent = hasUnits ? String(scopedCount) : "";
+    countBadge.hidden = !hasUnits;
+    filterInput.hidden = scopedCount <= 10;
+    orderBtn.hidden = scopedCount <= 1;
     collapseEntry = undefined;
     listHost.replaceChildren();
     const list = filteredEntries();
     if (!list.length) {
-      listHost.append(node("p", ui("No se encontraron resultados con este filtro."), "muted"));
+      listHost.append(node("p", searchFilter.trim() ? ui("No se encontraron resultados con este filtro.") : ui("Este proveedor todavía no tiene capítulos disponibles."), "muted"));
       showMoreBtn.hidden = true;
       updateToggleAllLabel();
       return;
@@ -1505,6 +1656,7 @@ export function contentControls(
     listStatus.textContent = ui("Esta edición no incluye la unidad de la sala.");
   }
 
+  renderProviders();
   renderSeasons();
   renderEntries();
   updateContinueCta();

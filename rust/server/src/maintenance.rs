@@ -7,7 +7,6 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
 };
-mod dotnet;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -187,12 +186,11 @@ fn restore(source: &Path, dest: &Path) -> Result<()> {
 }
 pub fn run(directory: &Path, args: &[OsString]) -> Result<bool> {
     match args {
-        [flag,src,dst] if flag=="--migrate-dotnet"=>staged(&PathBuf::from(src),&PathBuf::from(dst),dotnet::convert)?,
         [flag,dst] if flag=="--backup"=>staged(directory,&PathBuf::from(dst),backup)?,
         [flag,src,dst] if flag=="--restore"=>staged(&PathBuf::from(src),&PathBuf::from(dst),restore)?,
         []=>return Ok(false),
         [flag] if flag=="--scrape-once"=>return Ok(false),
-        _=>return Err("Uso: umd-server [--scrape-once | --migrate-dotnet ORIGEN DESTINO | --backup DESTINO | --restore COPIA DESTINO]".into())
+        _=>return Err("Uso: umd-server [--scrape-once | --backup DESTINO | --restore COPIA DESTINO]".into())
     }
     println!("Operación completada y verificada.");
     Ok(true)

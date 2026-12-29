@@ -464,6 +464,12 @@ async fn capibara_loads_only_public_chapter_metadata() {
     assert_eq!(out.items[0].metadata["units"].as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn capibara_is_disabled_by_default_in_server_config() {
+    let config = source::Config::read().unwrap();
+    assert_eq!(config.availability("capibaratraductor"), Some("disabled"));
+}
+
 #[tokio::test]
 async fn admin_import_catalog_merges_by_default_and_replaces_when_requested() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import {readdirSync, readFileSync} from "node:fs";
 import test from "node:test";
+import {
+  ALL_BOOK_PROVIDERS,
+  buildBookProviders,
+  canonicalChapterKey,
+  chapterNumericValue,
+  filterEntriesForBookProvider,
+  selectBookProvider,
+} from "../src/book-providers.ts";
 import {catalogGroup, groupMedia} from "../src/catalog-types.ts";
 import {recentCatalog, unifyCatalog} from "../src/catalog-union.ts";
 import {adultFilterKey, hideAdult, isAdultTitle} from "../src/content-filter.ts";
@@ -356,6 +364,97 @@ test("provider availability respects profile overrides and keeps priority when r
   assert.equal(providerEnabled("p2", "torrent-feed-archivo", storage), true);
   assert.deepEqual(disabledProvidersForProfile(null, storage), ["jkanime", "torrent-feed"]);
   assert.ok(disabledProvidersForProfile("p1", storage).includes("torrent-feed-archivo"));
+
+  setProfilePref("p1", "provider-enabled-capibaratraductor", "true", storage);
+  setProfilePref("p1", "provider-favorite-capibaratraductor", "true", storage);
+  assert.equal(providerEnabled("p1", "capibaratraductor", storage), false);
+  assert.ok(!preferredProvidersForProfile("p1", storage).includes("capibaratraductor"));
+});
+
+test("book provider selector defaults to the newest numeric chapter, flags latest, and filters per provider", () => {
+  assert.equal(canonicalChapterKey("01.50"), "1.5");
+  assert.equal(canonicalChapterKey("007"), "7");
+  assert.equal(chapterNumericValue("12.5"), 12.5);
+  assert.equal(chapterNumericValue("Cap. 498"), 498);
+
+  const makeEntry = (displayNumber) => ({
+    target: { unitKind: "chapter", displayNumber, seasonNumber: null },
+    sources: [],
+  });
+  const entries = ["1", "2", "10", "10.5", "11", "120", "498"].map(makeEntry);
+  const knownNames = new Map([
+    ["olympusxyz", "OlympusXYZ"],
+    ["manhwaweb", "ManhwaWeb"],
+    ["zonatmo", "ZonaTMO"],
+    ["jkanime", "JKAnime"],
+  ]);
+  const providers = buildBookProviders({
+    entries,
+    onlineProviders: {
+      olympusxyz: "hero",
+      manhwaweb: "hero-mw",
+      zonatmo: "hero-tmo",
+      jkanime: "ignored-video",
+    },
+    providerUnits: {
+      olympusxyz: ["1", "2", "10", "120"],
+      manhwaweb: ["1", "2", "10", "10.5", "11", "120", "498"],
+    },
+    knownNames,
+    providerOrder: ["olympusxyz", "manhwaweb", "zonatmo", "jkanime"],
+    isEnabled: () => true,
+    isBookProvider: id => id !== "jkanime",
+  });
+
+  assert.deepEqual(providers.map(p => p.id), ["olympusxyz", "manhwaweb", "zonatmo"]);
+  const olympus = providers.find(p => p.id === "olympusxyz");
+  const manhwaweb = providers.find(p => p.id === "manhwaweb");
+  const zonatmo = providers.find(p => p.id === "zonatmo");
+
+  assert.equal(olympus.count, 4);
+  assert.equal(olympus.latestNumber, 120);
+  assert.equal(olympus.isLatest, false);
+
+  assert.equal(manhwaweb.count, 7);
+  assert.equal(manhwaweb.latestNumber, 498);
+  assert.equal(manhwaweb.latestDisplay, "498");
+  assert.equal(manhwaweb.isLatest, true);
+
+  assert.equal(zonatmo.knownChapters, null);
+  assert.equal(zonatmo.isLatest, false);
+
+  // Default auto-selection picks the provider with the highest numeric chapter.
+  assert.deepEqual(selectBookProvider(providers, undefined, true), { id: "manhwaweb", auto: true });
+  // If previously auto-selected on "all" or an older provider before providerUnits arrived, upgrades to newest.
+  assert.deepEqual(selectBookProvider(providers, ALL_BOOK_PROVIDERS, true), { id: "manhwaweb", auto: true });
+  assert.deepEqual(selectBookProvider(providers, "olympusxyz", true), { id: "manhwaweb", auto: true });
+  // Manual user choice (including "all") is preserved.
+  assert.deepEqual(selectBookProvider(providers, "olympusxyz", false), { id: "olympusxyz", auto: false });
+  assert.deepEqual(selectBookProvider(providers, ALL_BOOK_PROVIDERS, false), { id: ALL_BOOK_PROVIDERS, auto: false });
+
+  // Filtering returns only the selected provider's chapters, or all chapters when "all" is active.
+  assert.deepEqual(
+    filterEntriesForBookProvider(entries, olympus).map(e => e.target.displayNumber),
+    ["1", "2", "10", "120"],
+  );
+  assert.deepEqual(
+    filterEntriesForBookProvider(entries, manhwaweb).map(e => e.target.displayNumber),
+    ["1", "2", "10", "10.5", "11", "120", "498"],
+  );
+  assert.equal(filterEntriesForBookProvider(entries, undefined).length, entries.length);
+  // Unrefreshed provider without providerUnits falls back to all entries until refreshed.
+  assert.equal(filterEntriesForBookProvider(entries, zonatmo).length, entries.length);
+
+  // When no provider has numeric chapters assigned yet, defaults to "all" (Todos).
+  const unindexed = buildBookProviders({
+    entries,
+    onlineProviders: { olympusxyz: "hero", manhwaweb: "hero-mw" },
+    knownNames,
+    providerOrder: ["olympusxyz", "manhwaweb"],
+    isEnabled: () => true,
+    isBookProvider: () => true,
+  });
+  assert.deepEqual(selectBookProvider(unindexed, undefined, true), { id: ALL_BOOK_PROVIDERS, auto: true });
 });
 
 test("locale.ts ui() guards prototype keys with Object.hasOwn and translates English strings", async () => {

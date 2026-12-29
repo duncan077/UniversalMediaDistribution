@@ -43,6 +43,7 @@ export interface CatalogItem {
   alternativeNames?: { name?: string; language?: string | null; aliasType?: string | null }[];
   contributors?: { name?: string; kind?: string | null; role?: string | null; url?: string | null }[];
   onlineProviders?: Record<string, string>;
+  providerUnits?: Record<string, string[]>;
   units?: unknown[];
   seasons?: unknown[];
   sources?: unknown[];
@@ -1396,9 +1397,14 @@ async function showDetails(initialItem: CatalogItem, unit?: ContentUnit, fromOnl
   const lastRefresh = itemRefreshTimes.get(item.syncId) ?? 0;
   const hasProviders = providerNames.length > 0;
   const needsArtwork = !safeImage(item.thumbnailRef);
-  if (Date.now() - lastRefresh > 5 * 60_000 && (fromOnline || serverAddress || hasProviders || needsArtwork)) {
+  const missingBookProviderUnits = item.mediaType.toLowerCase() === "book"
+    && hasProviders
+    && providerNames.some(id => !Array.isArray(item.providerUnits?.[id]) || item.providerUnits[id].length === 0);
+  const shouldRefresh = Date.now() - lastRefresh > 5 * 60_000
+    && (fromOnline || serverAddress || hasProviders || needsArtwork || missingBookProviderUnits);
+  if (shouldRefresh) {
     itemRefreshTimes.set(item.syncId, Date.now());
-    if (fromOnline) feedback.textContent = ui("Consultando proveedores…");
+    if (fromOnline || missingBookProviderUnits) feedback.textContent = ui("Consultando proveedores…");
     void afterPaint().then(() => {
       if (signal.aborted) return null;
       return invokeProfile<RefreshItemResult>("refresh_item", {
@@ -1411,7 +1417,7 @@ async function showDetails(initialItem: CatalogItem, unit?: ContentUnit, fromOnl
       });
     }).then(async res => {
       if (!res || seq !== detailSequence || signal.aborted) return;
-      if (fromOnline) feedback.textContent = res.errors.length && !res.sourcesChecked.length ? ui("No se pudo actualizar la ficha.") : "";
+      if (fromOnline || missingBookProviderUnits) feedback.textContent = res.errors.length && !res.sourcesChecked.length ? ui("No se pudo actualizar la ficha.") : "";
       if (!res.changed) return;
       await load();
       void refreshContinue().catch(() => {});
@@ -1419,7 +1425,7 @@ async function showDetails(initialItem: CatalogItem, unit?: ContentUnit, fromOnl
         void showDetails(res.item, unit);
       }
     }).catch(() => {
-      if (fromOnline && !signal.aborted) feedback.textContent = ui("No se pudo actualizar la ficha.");
+      if ((fromOnline || missingBookProviderUnits) && !signal.aborted) feedback.textContent = ui("No se pudo actualizar la ficha.");
     });
   }
 }

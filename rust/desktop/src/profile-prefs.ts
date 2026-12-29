@@ -38,7 +38,10 @@ export function clearProfilePrefs(profileId: string, storage: KeyValueStore = lo
   for (const key of keys) storage.removeItem(key);
 }
 
+const DISABLED_PROVIDERS = new Set(["capibaratraductor"]);
+
 export function providerEnabled(profileId: string | null, id: string, storage: KeyValueStore = localStorage): boolean {
+  if (DISABLED_PROVIDERS.has(id)) return false;
   return getProfilePref(profileId, "provider-enabled-" + id, storage) !== "false";
 }
 

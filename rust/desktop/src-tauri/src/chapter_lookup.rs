@@ -10,8 +10,7 @@ use umd_core::{
 use umd_providers::Entry;
 use uuid::Uuid;
 
-const SITES: [&str; 6] = [
-    "capibaratraductor",
+const SITES: [&str; 5] = [
     "olympusxyz",
     "manhwaweb",
     "leercapitulo",
@@ -176,17 +175,11 @@ async fn local_title(store: CatalogStore, id: Uuid) -> CommandResult<CatalogItem
 async fn detail(
     site: &str,
     edition: &EditionRef,
-    cap: &Capibara,
+    _cap: &Capibara,
 ) -> CommandResult<(String, CatalogItem)> {
     match edition {
-        EditionRef::Capibara(edition) if site == "capibaratraductor" => {
-            let mut item = cap.edition_detail(edition).await?;
-            let external = item.id().map_err(|e| e.to_string())?.to_string();
-            item.metadata.insert(
-                "capibaraEdition".into(),
-                serde_json::to_value(edition).map_err(|e| e.to_string())?,
-            );
-            Ok((external, item))
+        EditionRef::Capibara(_) if site == "capibaratraductor" => {
+            Err("CapibaraTraductor está desactivado.".into())
         }
         EditionRef::Native(entry) => {
             let item = crate::providers::open(site)
@@ -383,27 +376,16 @@ fn similarity(a: &[char], b: &[char]) -> u32 {
     let size = a.len().max(b.len());
     ((size - row[b.len()]) * 1000 / size) as u32
 }
-async fn candidates(site: &'static str, names: &[String], cap: &Capibara) -> Vec<Candidate> {
+async fn candidates(site: &'static str, names: &[String], _cap: &Capibara) -> Vec<Candidate> {
+    if site == "capibaratraductor" {
+        return Vec::new();
+    }
     let mut src = crate::providers::open(site).await.ok();
     let terms: Vec<_> = names.iter().map(|s| normalized(s)).collect();
     let mut choices = vec![];
     let mut seen = HashSet::new();
     for term in names {
-        let rows: Vec<_> = if site == "capibaratraductor" {
-            let Ok(page) = cap.search(term, 1).await else {
-                break;
-            };
-            page.items
-                .into_iter()
-                .map(|h| {
-                    (
-                        format!("{}:{}", h.edition.joint, h.edition.id),
-                        h.title,
-                        EditionRef::Capibara(h.edition),
-                    )
-                })
-                .collect()
-        } else if let Some(source) = src.as_mut() {
+        let rows: Vec<_> = if let Some(source) = src.as_mut() {
             let Ok(page) = source.search(term, 1).await else {
                 continue;
             };
@@ -512,6 +494,7 @@ mod tests {
             json!({"name":"Obra","mediaType":"book","subtype":"light_novel",
             "units":[{"kind":"chapter","displayNumber":"1.5"}]}),
         );
+        assert!(!lookup_sites(&manga).contains(&"capibaratraductor"));
         assert!(!lookup_sites(&novel).contains(&"capibaratraductor"));
         assert!(available_unit(&novel, Some("1.5"), None).is_none());
         assert!(!same_edition(&manga, &novel));

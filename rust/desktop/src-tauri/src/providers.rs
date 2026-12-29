@@ -457,7 +457,6 @@ pub async fn provider_interactive(
     language: Option<String>,
 ) -> CommandResult<Uuid> {
     let page = match site.as_str() {
-        "capibaratraductor" => "https://capibaratraductor.com/",
         "framextv" => umd_providers::FRAMEX_WEB_BASE,
         _ => Site::parse(&site).ok_or("Proveedor desconocido.")?.base(),
     };
@@ -523,7 +522,7 @@ async fn daily_entries(site: &str, store: &CatalogStore) -> CommandResult<Vec<En
 #[tauri::command]
 pub async fn import_daily_updates(
     store: State<'_, CatalogStore>,
-    capibara: State<'_, crate::capibara::Capibara>,
+    _capibara: State<'_, crate::capibara::Capibara>,
     sites: Vec<String>,
     hide_adult: bool,
 ) -> CommandResult<usize> {
@@ -535,11 +534,10 @@ pub async fn import_daily_updates(
     let mut unique = std::collections::HashSet::new();
     let sites = sites
         .into_iter()
-        .filter(|site| Site::parse(site).is_some() || site == "capibaratraductor")
+        .filter(|site| Site::parse(site).is_some())
         .filter(|site| unique.insert(site.clone()))
         .collect::<Vec<_>>();
     let store = store.inner();
-    let capibara = capibara.inner();
     let mut jobs = stream::iter(sites).map(|site| async move {
         let key = format!("daily-import-{site}-{hide_adult}");
         let now = chrono::Utc::now().timestamp();
@@ -553,15 +551,7 @@ pub async fn import_daily_updates(
         if !due {
             return Ok::<usize, String>(0);
         }
-        let entries: Vec<(String, CatalogItem)> = if site == "capibaratraductor" {
-            capibara.daily().await?.items.into_iter().take(100).filter_map(|hit| {
-                let item: CatalogItem = serde_json::from_value(serde_json::json!({
-                    "syncId":hit.edition.sync_id(), "name":hit.title, "mediaType":"book", "subtype":"manga", "capibaraEdition":hit.edition
-                })).ok()?;
-                let external = if hit.edition.joint { format!("joint-{}", hit.edition.id) } else { hit.edition.id.to_string() };
-                Some((external, item))
-            }).collect()
-        } else {
+        let entries: Vec<(String, CatalogItem)> = {
             let mut classified = Vec::new();
             for entry in daily_entries(&site, store).await? {
                 let item = if entry.preview["mediaType"] == "book" && !entry.preview["subtype"].is_string() {
@@ -604,7 +594,7 @@ pub async fn import_daily_updates(
 #[tauri::command]
 pub async fn refresh_saved_editions(
     store: State<'_, CatalogStore>,
-    capibara: State<'_, crate::capibara::Capibara>,
+    _capibara: State<'_, crate::capibara::Capibara>,
     sites: Vec<String>,
 ) -> CommandResult<usize> {
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -616,7 +606,7 @@ pub async fn refresh_saved_editions(
     use futures_util::{stream, StreamExt, TryStreamExt};
     let mut groups = std::collections::BTreeMap::new();
     for (id, name, site, external) in editions {
-        if sites.contains(&site) {
+        if site != "capibaratraductor" && sites.contains(&site) {
             groups
                 .entry(site)
                 .or_insert_with(Vec::new)
@@ -624,7 +614,6 @@ pub async fn refresh_saved_editions(
         }
     }
     let store = store.inner();
-    let capibara = capibara.inner();
     stream::iter(groups)
         .map(|(site, rows)| async move {
             let mut updated = 0;
@@ -653,42 +642,14 @@ pub async fn refresh_saved_editions(
                 };
                 let key = item.key();
                 let result: CommandResult<CatalogItem> = async {
-                    if site == "capibaratraductor" {
-                        let edition = if let Some(e) = item
-                            .metadata
-                            .get("capibaraEdition")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        {
-                            e
-                        } else {
-                            let target = umd_core::capibara::edition_id(id)
-                                .or_else(|| external.parse().ok())
-                                .ok_or("Edición desconocida.")?;
-                            capibara
-                                .search(&name, 1)
-                                .await?
-                                .items
-                                .into_iter()
-                                .map(|h| h.edition)
-                                .find(|e| e.id == target)
-                                .ok_or("Edición desconocida.")?
-                        };
-                        let mut fresh = capibara.edition_detail(&edition).await?;
-                        fresh.metadata.insert(
-                            "capibaraEdition".into(),
-                            serde_json::to_value(edition).map_err(|e| e.to_string())?,
-                        );
-                        Ok(fresh)
-                    } else {
-                        open(&site)
-                            .await?
-                            .detail(&Entry {
-                                external_id: external.clone(),
-                                preview: serde_json::json!({"name":name, "subtype":item.subtype}),
-                            })
-                            .await
-                            .map_err(explain)
-                    }
+                    open(&site)
+                        .await?
+                        .detail(&Entry {
+                            external_id: external.clone(),
+                            preview: serde_json::json!({"name":name, "subtype":item.subtype}),
+                        })
+                        .await
+                        .map_err(explain)
                 }
                 .await;
                 let success = match result {
@@ -739,35 +700,12 @@ async fn fetch_linked_provider_detail(
     item: &CatalogItem,
     site: &str,
     external: &str,
-    capibara: &crate::capibara::Capibara,
+    _capibara: &crate::capibara::Capibara,
 ) -> CommandResult<CatalogItem> {
     if site == "capibaratraductor" {
-        let edition = if let Some(e) = item
-            .metadata
-            .get("capibaraEdition")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-        {
-            e
-        } else {
-            let target = umd_core::capibara::edition_reference(external)
-                .or_else(|| umd_core::capibara::edition_id(id).map(|_| id))
-                .ok_or("Edición desconocida.")?;
-            capibara
-                .search(&item.name, 1)
-                .await?
-                .items
-                .into_iter()
-                .map(|h| h.edition)
-                .find(|e| e.sync_id() == target)
-                .ok_or("Edición desconocida.")?
-        };
-        let mut fresh = capibara.edition_detail(&edition).await?;
-        fresh.metadata.insert(
-            "capibaraEdition".into(),
-            serde_json::to_value(edition).map_err(|e| e.to_string())?,
-        );
-        Ok(fresh)
-    } else if site.starts_with("json-") {
+        return Err("CapibaraTraductor está desactivado.".into());
+    }
+    if site.starts_with("json-") {
         let root = location(site).ok_or("Proveedor desconocido.")?;
         let url = root
             .join(&format!("items/{id}"))
@@ -858,17 +796,11 @@ pub async fn refresh_item(
             }
         }
     }
-    if !linked.iter().any(|(s, _)| s == "capibaratraductor") {
-        if let Some(cap_id) = umd_core::capibara::edition_id(id) {
-            linked.push(("capibaratraductor".into(), cap_id.to_string()));
-        }
-    }
-    linked.retain(|(site, _)| !disabled_sites.contains(site));
+    linked.retain(|(site, _)| site != "capibaratraductor" && !disabled_sites.contains(site));
 
     // 3. Refresh each linked provider edition.
     for (site, external) in &linked {
-        if site != "capibaratraductor" && !site.starts_with("json-") && Site::parse(site).is_none()
-        {
+        if !site.starts_with("json-") && Site::parse(site).is_none() {
             continue;
         }
         match fetch_linked_provider_detail(id, &item, site, external, &capibara).await {

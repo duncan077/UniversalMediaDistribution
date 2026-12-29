@@ -20,7 +20,6 @@ pub const PROVIDERS: &[(&str, &str)] = &[
     ("animeav1", "AnimeAV1"),
     ("framextv", "FramexTV"),
     ("manhwaweb", "ManhwaWeb"),
-    ("capibaratraductor", "CapibaraTraductor"),
     ("doramasflix", "DoramasFlix"),
     ("leercapitulo", "LeerCapitulo"),
     ("zonatmo", "ZonaTMO"),
@@ -36,9 +35,6 @@ pub const PROVIDERS: &[(&str, &str)] = &[
 pub(crate) const MAX_PARALLEL_WEBVIEWS: usize = 4;
 
 pub fn provider_base(id: &str) -> Option<&'static str> {
-    if id == "capibaratraductor" {
-        return Some("https://capibaratraductor.com/");
-    }
     if id == "framextv" {
         return Some(umd_providers::FRAMEX_WEB_BASE);
     }
@@ -55,9 +51,6 @@ pub fn provider_name(id: &str) -> &'static str {
 pub fn provider_for_url(url: &url::Url) -> Option<&'static str> {
     let host = url.host_str()?.trim().to_ascii_lowercase();
     let bare = host.strip_prefix("www.").unwrap_or(&host);
-    if bare == "capibaratraductor.com" {
-        return Some("capibaratraductor");
-    }
     Site::from_host(bare).map(Site::id)
 }
 
@@ -193,6 +186,11 @@ impl LocalStore {
             tx.execute("INSERT OR IGNORE INTO providers(id) VALUES(?)", [id])
                 .map_err(|e| e.to_string())?;
         }
+        tx.execute(
+            "UPDATE providers SET enabled=0 WHERE id='capibaratraductor'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         migrate_framex_titles(&tx).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
 
@@ -908,7 +906,7 @@ mod tests {
         );
         assert_eq!(
             provider_for_url(&url::Url::parse("https://capibaratraductor.com/scan/manga/uno").unwrap()),
-            Some("capibaratraductor")
+            None
         );
         assert_eq!(
             provider_for_url(&url::Url::parse("https://example.org/foo").unwrap()),

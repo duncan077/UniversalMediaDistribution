@@ -31,17 +31,7 @@ export function activeProfileId(): string | null {
 }
 
 export function windowProfile(): Promise<Profiles> {
-  return context ??= invoke<Profiles>("profiles").then(async state => {
-    const legacy = await invoke<{ receipt: string; values: Record<string, string> } | null>(
-      "legacy_preferences", { profileId: state.activeId },
-    ).catch(() => null);
-    if (legacy) {
-      const receiptKey = profilePrefKey(state.activeId, "legacy-prefs-receipt");
-      if (localStorage.getItem(receiptKey) !== legacy.receipt) {
-        for (const [key, value] of Object.entries(legacy.values)) setProfilePref(state.activeId, key, value);
-        localStorage.setItem(receiptKey, legacy.receipt);
-      }
-    }
+  return context ??= invoke<Profiles>("profiles").then(state => {
     cachedActiveId = state.activeId;
     return state;
   }).catch(error => {

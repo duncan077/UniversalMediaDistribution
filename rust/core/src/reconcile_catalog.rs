@@ -27,7 +27,7 @@ fn unique_titles(doc: &CatalogDocument) -> Result<HashMap<String, Option<&Catalo
     }
     Ok(names)
 }
-const COLLECTIONS: [&str; 10] = [
+const COLLECTIONS: [&str; 11] = [
     "alternativeNames",
     "aliases",
     "units",
@@ -38,6 +38,7 @@ const COLLECTIONS: [&str; 10] = [
     "distributionRights",
     "sources",
     "onlineProviders",
+    "providerUnits",
 ];
 
 fn priority(item: &CatalogItem) -> (i64, &str, &str, bool) {

@@ -176,23 +176,6 @@ async fn profiles(reader: State<'_, CatalogReads>) -> CommandResult<umd_core::Pr
 }
 
 #[tauri::command]
-async fn legacy_preferences(
-    profile_id: Uuid,
-    reader: State<'_, CatalogReads>,
-) -> CommandResult<Option<serde_json::Value>> {
-    let store = reader.0.get();
-    work(move || {
-        store.for_profile(profile_id).map_err(|e| e.to_string())?;
-        store
-            .setting(&format!("legacy-prefs-{profile_id}"))
-            .map_err(|e| e.to_string())?
-            .map(|raw| serde_json::from_str(&raw).map_err(|e| e.to_string()))
-            .transpose()
-    })
-    .await
-}
-
-#[tauri::command]
 async fn resume_item(
     profile_id: Uuid,
     hide_adult: bool,
@@ -871,17 +854,6 @@ async fn online_page_at(
             params.retain(|(name, _)| *name != "hideAdult");
             response = catalog_response(base, "api/v1/catalog/search", &params).await?;
         }
-        if response.status() == reqwest::StatusCode::BAD_REQUEST
-            && f.subtype_group.as_deref()
-                .is_some_and(|g| matches!(g, "manga" | "prose" | "comic"))
-        {
-            // Older .NET servers accept the book media type and only know the video groups.
-            params.retain(|(name, _)| *name != "subtypeGroup");
-            if query.media_type.is_none() {
-                params.push(("mediaType", "book"));
-            }
-            response = catalog_response(base, "api/v1/catalog/search", &params).await?;
-        }
         catalog_document(response).await?
     };
     Ok(OnlinePage {
@@ -991,7 +963,6 @@ pub fn run() {
             library_summaries,
             library,
             profiles,
-            legacy_preferences,
             remote::edit_profile,
             remote::account_current,
             remote::account_sync,
@@ -1216,51 +1187,6 @@ mod online_catalog_tests {
             store.setting("server_url").unwrap().as_deref(),
             Some(base.as_str())
         );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn older_server_book_search_preserves_subtype_provider_and_pagination() {
-        use axum::{http::StatusCode, response::IntoResponse};
-        let app = Router::new().route(
-            "/api/v1/catalog/search",
-            get(|Query(query): Query<HashMap<String, String>>| async move {
-                if query.contains_key("subtypeGroup") {
-                    return StatusCode::BAD_REQUEST.into_response();
-                }
-                assert_eq!(query["mediaType"], "book");
-                assert_eq!(query["provider"], "zonatmo");
-                assert_eq!(query["cursor"], "previous");
-                let document = serde_json::json!({
-                    "format": "universal-media-distribution.catalog", "version":1,
-                    "items": [
-                        {"syncId":Uuid::from_u128(11),"name":"Obra","subtype":"manga","mediaType":"book", "onlineProviders":{"zonatmo":"manga"}},
-                        {"syncId":Uuid::from_u128(12),"name":"Obra","subtype":"novel","mediaType":"book", "onlineProviders":{"zonatmo":"novela"}},
-                        {"syncId":Uuid::from_u128(13),"name":"Otra","subtype":"manga","mediaType":"book"}
-                    ]
-                });
-                ([("x-umd-next-cursor", "next")], Json(document)).into_response()
-            }),
-        );
-        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let store = CatalogStore::in_memory().unwrap();
-        store
-            .set_setting("server_url", &format!("http://{}/", socket.local_addr().unwrap()))
-            .unwrap();
-        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-        let query = CatalogQuery {
-            cursor: Some("previous".into()),
-            filters: umd_core::CatalogFilters {
-                subtype_group: Some("manga".into()),
-                source_provider: Some("zonatmo".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let page = online_page(&store, query, false, false).await.unwrap();
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].sync_id, Some(Uuid::from_u128(11)));
-        assert_eq!(page.next.as_deref(), Some("next"));
         server.abort();
     }
 }

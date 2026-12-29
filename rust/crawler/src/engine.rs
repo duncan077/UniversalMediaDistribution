@@ -5,7 +5,7 @@ use crate::{
 };
 use rusqlite::params;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -17,7 +17,7 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
 };
-use umd_core::{capibara, CatalogItem, CatalogThumbnailUrls, MAX_DOCUMENT_BYTES, MAX_THUMBNAIL_SOURCE_BYTES};
+use umd_core::{CatalogItem, CatalogThumbnailUrls, MAX_THUMBNAIL_SOURCE_BYTES};
 use umd_providers::{Entry, ExternalRequest, Failure, Provider, Site};
 use url::Url;
 use uuid::Uuid;
@@ -1291,11 +1291,6 @@ async fn wait_or_stop(
 
 enum WebViewSource {
     Native(Box<Provider>),
-    Capibara {
-        base: Url,
-        app: AppHandle,
-        webview: WebViewRunner,
-    },
 }
 
 async fn open_webview_source(
@@ -1305,13 +1300,6 @@ async fn open_webview_source(
     app: AppHandle,
     webview: WebViewRunner,
 ) -> Result<WebViewSource, Failure> {
-    if id == "capibaratraductor" {
-        return Ok(WebViewSource::Capibara {
-            base: base.clone(),
-            app,
-            webview,
-        });
-    }
     let site = Site::parse(id).ok_or(Failure {
         kind: "configuration_required",
         retry: 0,
@@ -1330,13 +1318,6 @@ async fn open_webview_source_for_page(
     app: AppHandle,
     webview: WebViewRunner,
 ) -> Result<WebViewSource, Failure> {
-    if id == "capibaratraductor" {
-        return Ok(WebViewSource::Capibara {
-            base: origin.clone(),
-            app,
-            webview,
-        });
-    }
     let site = Site::parse(id).ok_or(Failure {
         kind: "configuration_required",
         retry: 0,
@@ -1377,103 +1358,6 @@ impl WebViewSource {
                 }
                 Ok(entries)
             }
-            Self::Capibara { base, app, webview } => {
-                let parts: Vec<_> = url
-                    .path()
-                    .trim_matches('/')
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                match parts.as_slice() {
-                    [scan, "manga", slug]
-                        if capibara::valid_slug(scan) && capibara::valid_slug(slug) =>
-                    {
-                        let api_url = base
-                            .join(&format!("api/manga-custom/{slug}"))
-                            .map_err(|_| Failure {
-                                kind: "parse_or_storage_error",
-                                retry: 0,
-                                status: None,
-                            })?;
-                        let page = webview
-                            .fetch_one(
-                                app,
-                                base,
-                                ExternalRequest {
-                                    url: api_url,
-                                    method: "GET".into(),
-                                    headers: vec![
-                                        ("accept".into(), "application/json".into()),
-                                        ("x-organization".into(), (*scan).to_owned()),
-                                    ],
-                                    body: None,
-                                    limit: MAX_DOCUMENT_BYTES,
-                                },
-                            )
-                            .await?;
-                        let bytes = check_status(page)?;
-                        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| Failure {
-                            kind: "parse_or_storage_error",
-                            retry: 0,
-                            status: None,
-                        })?;
-                        if envelope["status"] == true {
-                            if let Some(ed) = capibara::Edition::read(&envelope["data"]) {
-                                return Ok(vec![Preview {
-                                    external_id: ed.id.to_string(),
-                                    preview: json!(ed),
-                                }]);
-                            }
-                        }
-                        Ok(Vec::new())
-                    }
-                    ["joint", slug] if capibara::valid_slug(slug) => {
-                        let api_url = base.join(&format!("api/joint/{slug}")).map_err(|_| Failure {
-                            kind: "parse_or_storage_error",
-                            retry: 0,
-                            status: None,
-                        })?;
-                        let page = webview
-                            .fetch_one(
-                                app,
-                                base,
-                                ExternalRequest {
-                                    url: api_url,
-                                    method: "GET".into(),
-                                    headers: vec![("accept".into(), "application/json".into())],
-                                    body: None,
-                                    limit: MAX_DOCUMENT_BYTES,
-                                },
-                            )
-                            .await?;
-                        let bytes = check_status(page)?;
-                        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| Failure {
-                            kind: "parse_or_storage_error",
-                            retry: 0,
-                            status: None,
-                        })?;
-                        if envelope["status"] == true {
-                            if let Some(ed) = capibara::Edition::read(&envelope["data"]) {
-                                return Ok(vec![Preview {
-                                    external_id: format!("joint-{}", ed.id),
-                                    preview: json!(ed),
-                                }]);
-                            }
-                        }
-                        Ok(Vec::new())
-                    }
-                    _ => {
-                        let page_num = url
-                            .query_pairs()
-                            .find(|(k, _)| k == "page")
-                            .and_then(|(_, v)| v.parse::<u32>().ok())
-                            .filter(|n| (1..=10000).contains(n))
-                            .unwrap_or(1);
-                        let (items, _) = self.list(false, Some(&page_num.to_string())).await?;
-                        Ok(items)
-                    }
-                }
-            }
         }
     }
     async fn list(
@@ -1500,67 +1384,6 @@ impl WebViewSource {
                     next,
                 ))
             }
-            Self::Capibara { base, app, webview } => {
-                let page_num = cursor.unwrap_or("1").parse::<u32>().map_err(|_| Failure {
-                    kind: "parse_or_storage_error",
-                    retry: 0,
-                    status: None,
-                })?;
-                let mut url = base.join("api/manga-custom").map_err(|_| Failure {
-                    kind: "parse_or_storage_error",
-                    retry: 0,
-                    status: None,
-                })?;
-                url.query_pairs_mut()
-                    .append_pair("page", &page_num.to_string())
-                    .append_pair("limit", "20")
-                    .append_pair("order", "latest")
-                    .append_pair("nsfw", "false");
-                let page = webview
-                    .fetch_one(
-                        app,
-                        base,
-                        ExternalRequest {
-                            url,
-                            method: "GET".into(),
-                            headers: vec![("accept".into(), "application/json".into())],
-                            body: None,
-                            limit: MAX_DOCUMENT_BYTES,
-                        },
-                    )
-                    .await?;
-                let bytes = check_status(page)?;
-                let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| Failure {
-                    kind: "parse_or_storage_error",
-                    retry: 0,
-                    status: None,
-                })?;
-                if envelope["status"] != true {
-                    return Err(Failure {
-                        kind: "parse_or_storage_error",
-                        retry: 0,
-                        status: None,
-                    });
-                }
-                let listing = capibara::listing(&envelope["data"], page_num).map_err(|_| Failure {
-                    kind: "parse_or_storage_error",
-                    retry: 0,
-                    status: None,
-                })?;
-                let items = listing
-                    .items
-                    .into_iter()
-                    .map(|h| Preview {
-                        external_id: format!(
-                            "{}{}",
-                            if h.edition.joint { "joint-" } else { "" },
-                            h.edition.id
-                        ),
-                        preview: json!(h.edition),
-                    })
-                    .collect();
-                Ok((items, listing.next_page.map(|n| n.to_string())))
-            }
         }
     }
 
@@ -1574,89 +1397,10 @@ impl WebViewSource {
                     })
                     .await
             }
-            Self::Capibara { base, app, webview } => {
-                let ed: capibara::Edition =
-                    serde_json::from_value(entry.preview.clone()).map_err(|_| Failure {
-                        kind: "parse_or_storage_error",
-                        retry: 0,
-                        status: None,
-                    })?;
-                if !ed.valid() {
-                    return Err(Failure {
-                        kind: "parse_or_storage_error",
-                        retry: 0,
-                        status: None,
-                    });
-                }
-                let part = if ed.joint { "joint" } else { "manga-custom" };
-                let url = base
-                    .join(&format!("api/{part}/{}", ed.slug))
-                    .map_err(|_| Failure {
-                        kind: "parse_or_storage_error",
-                        retry: 0,
-                        status: None,
-                    })?;
-                let mut headers = vec![("accept".into(), "application/json".into())];
-                if !ed.joint {
-                    headers.push(("x-organization".into(), ed.scan.clone()));
-                }
-                let page = webview
-                    .fetch_one(
-                        app,
-                        base,
-                        ExternalRequest {
-                            url,
-                            method: "GET".into(),
-                            headers,
-                            body: None,
-                            limit: MAX_DOCUMENT_BYTES,
-                        },
-                    )
-                    .await?;
-                let bytes = check_status(page)?;
-                let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| Failure {
-                    kind: "parse_or_storage_error",
-                    retry: 0,
-                    status: None,
-                })?;
-                if envelope["status"] != true {
-                    return Err(Failure {
-                        kind: "parse_or_storage_error",
-                        retry: 0,
-                        status: None,
-                    });
-                }
-                capibara::detail(&ed, &envelope["data"]).map_err(|_| Failure {
-                    kind: "parse_or_storage_error",
-                    retry: 0,
-                    status: None,
-                })
-            }
         }
     }
 }
 
-fn check_status(page: umd_providers::ExternalPage) -> Result<Vec<u8>, Failure> {
-    if page.status == 429 || (page.status == 503 && page.retry_after.is_some()) {
-        return Err(Failure {
-            kind: "throttled",
-            status: Some(page.status),
-            retry: page.retry_after.unwrap_or(3600).clamp(1, 86400),
-        });
-    }
-    if !(200..300).contains(&page.status) {
-        return Err(Failure {
-            status: Some(page.status),
-            retry: 0,
-            kind: match page.status {
-                404 | 410 => "not_found",
-                401 | 403 => "challenge_or_access_denied",
-                _ => "network",
-            },
-        });
-    }
-    Ok(page.bytes)
-}
 
 #[cfg(test)]
 mod tests {

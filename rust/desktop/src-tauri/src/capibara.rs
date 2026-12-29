@@ -20,6 +20,7 @@ pub struct Capibara {
     client: Client,
 }
 
+#[allow(dead_code)]
 impl Capibara {
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = browser_http::client_builder()
@@ -315,43 +316,41 @@ impl Capibara {
 }
 
 #[tauri::command]
-pub async fn capibara_updates(provider: State<'_, Capibara>) -> CommandResult<SearchPage> {
-    provider.daily().await
+pub async fn capibara_updates(_provider: State<'_, Capibara>) -> CommandResult<SearchPage> {
+    Err("CapibaraTraductor está desactivado.".into())
 }
 #[tauri::command]
 pub async fn capibara_search(
-    query: String,
-    page: u32,
-    provider: State<'_, Capibara>,
+    _query: String,
+    _page: u32,
+    _provider: State<'_, Capibara>,
 ) -> CommandResult<SearchPage> {
-    provider.search(&query, page).await
+    Err("CapibaraTraductor está desactivado.".into())
 }
 
 #[tauri::command]
 pub async fn capibara_add(
-    edition: Edition,
-    hide_adult: Option<bool>,
-    provider: State<'_, Capibara>,
-    store: State<'_, CatalogStore>,
+    _edition: Edition,
+    _hide_adult: Option<bool>,
+    _provider: State<'_, Capibara>,
+    _store: State<'_, CatalogStore>,
 ) -> CommandResult<CatalogItem> {
-    provider
-        .add(edition, store.inner().clone(), hide_adult.unwrap_or(false))
-        .await
+    Err("CapibaraTraductor está desactivado.".into())
 }
 
 #[tauri::command]
-pub fn capibara_linked(id: Uuid) -> bool {
-    edition_id(id).is_some()
+pub fn capibara_linked(_id: Uuid) -> bool {
+    false
 }
 
 #[tauri::command]
 pub async fn capibara_pages(
-    id: Uuid,
-    chapter: String,
-    provider: State<'_, Capibara>,
-    store: State<'_, CatalogStore>,
+    _id: Uuid,
+    _chapter: String,
+    _provider: State<'_, Capibara>,
+    _store: State<'_, CatalogStore>,
 ) -> CommandResult<Vec<String>> {
-    provider.pages(store.inner().clone(), id, chapter).await
+    Err("CapibaraTraductor está desactivado.".into())
 }
 
 #[cfg(test)]
@@ -436,7 +435,8 @@ mod tests {
             .await
             .unwrap();
         let id = item.sync_id.unwrap();
-        assert!(capibara_linked(id));
+        assert!(edition_id(id).is_some());
+        assert!(!capibara_linked(id));
         assert!(!capibara_linked(Uuid::new_v4()));
         let units = item.metadata["units"].as_array().unwrap();
         assert_eq!(

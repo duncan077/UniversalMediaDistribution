@@ -92,7 +92,7 @@
   "Eliminar perfil": "Delete profile",
   "Conservar": "Keep",
   "Respaldo de la biblioteca": "Library backup",
-  "Podés restaurar una copia de UMD (.umddb) o del cliente .NET (.umdbackup). La conversión incorpora el catálogo, los perfiles, los títulos eliminados y los ajustes compatibles. También recupera las sesiones vigentes y las credenciales de metadatos en el almacenamiento privado de cada perfil.": "Restore a UMD backup (.umddb) or a .NET client backup (.umdbackup). The conversion includes the catalog, profiles, deleted titles and compatible settings. It restores valid sessions and metadata credentials into each profile's private storage.",
+  "Podés guardar y restaurar una copia completa de tu biblioteca UMD (.umddb), incluyendo el catálogo, los perfiles locales y su progreso.": "Save and restore a complete copy of your UMD library (.umddb), including the catalog, local profiles, and progress.",
   "Tipo de obra": "Title type",
   "Manga y manhwa": "Manga and manhwa",
   "Libros y novelas": "Books and novels",
@@ -698,5 +698,10 @@
   "Conectado": "Connected",
   "Cambiando de servidor…": "Switching server…",
   "Controlando el reproductor web · Pulsá Esc o Atrás para volver a la barra.": "Controlling web player · Press Esc or Back to return to the toolbar.",
-  "Video detectado. Elegí «Usar el reproductor de UMD» para pasarlo al reproductor nativo.": "Video detected. Choose “Use the UMD player” to switch to the native player."
+  "Video detectado. Elegí «Usar el reproductor de UMD» para pasarlo al reproductor nativo.": "Video detected. Choose “Use the UMD player” to switch to the native player.",
+  "Proveedor de capítulos": "Chapter provider",
+  "Último": "Latest",
+  "Cap. {0}": "Ch. {0}",
+  "{0} caps": "{0} ch.",
+  "Este proveedor todavía no tiene capítulos disponibles.": "This provider has no chapters available yet."
 }

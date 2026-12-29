@@ -438,6 +438,8 @@ pub async fn account_restore(
     .await?;
     session.revision = Some(revision);
     session.pending = None;
+    session.delta_base = None;
+    session.etag = None;
     session.last_sync = None;
     Ok(())
 }
@@ -713,8 +715,8 @@ async fn synchronize(
             .as_i64()
             .filter(|v| *v > expected)
             .ok_or("El servidor devolvió una revisión inválida.")?;
-        // A .NET server can reconcile simultaneous uploads itself. Never use
-        // the outbound document as a stand-in for the merged server result.
+        // Never use the outbound document as a stand-in if the server advanced
+        // past the expected revision while reconciling concurrent uploads.
         if revision != expected.saturating_add(1) {
             continue;
         }
@@ -892,7 +894,7 @@ mod tests {
         server.abort();
     }
     #[tokio::test]
-    async fn empty_dotnet_backup_starts_at_revision_zero_but_unauthorized_is_an_error() {
+    async fn empty_account_backup_starts_at_revision_zero_but_unauthorized_is_an_error() {
         use axum::{http::StatusCode, routing::get, Router};
         for status in [StatusCode::NOT_FOUND, StatusCode::UNAUTHORIZED] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

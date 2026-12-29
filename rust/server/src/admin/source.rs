@@ -51,7 +51,7 @@ impl Config {
                 .filter(|n| (lo..=hi).contains(n))
                 .ok_or_else(|| format!("{name} must be between {lo} and {hi}")),
         };
-        let disabled: Vec<_> = var("UMD_CRAWLER_DISABLED_PROVIDERS")
+        let mut disabled: Vec<_> = var("UMD_CRAWLER_DISABLED_PROVIDERS")
             .unwrap_or_default()
             .split(',')
             .map(str::trim)
@@ -63,6 +63,9 @@ impl Config {
             .any(|s| !PROVIDERS.iter().any(|(id, _)| id == s) && !torrent_provider_id(s))
         {
             return Err("Unknown disabled provider".into());
+        }
+        if !disabled.iter().any(|s| s == "capibaratraductor") {
+            disabled.push("capibaratraductor".into());
         }
         let mut bases = BTreeMap::new();
         for &(id, _) in PROVIDERS {

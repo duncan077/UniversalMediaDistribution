@@ -1158,6 +1158,23 @@ impl CatalogStore {
             })
             .ok_or_else(bad)?;
         units.remove(index);
+        if target.season_number.is_none() && kind == "chapter" {
+            if let Some(map) = item
+                .metadata
+                .get_mut("providerUnits")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for list in map.values_mut() {
+                    if let Some(arr) = list.as_array_mut() {
+                        arr.retain(|v| v.as_str() != Some(number));
+                    }
+                }
+                map.retain(|_, v| v.as_array().is_some_and(|arr| !arr.is_empty()));
+                if map.is_empty() {
+                    item.metadata.remove("providerUnits");
+                }
+            }
+        }
         Self::import_into(&tx, &CatalogDocument::new(vec![item.clone()]), false)?;
         tx.commit()?;
         if let Ok(mut cache) = self.2.lock() {
@@ -1256,7 +1273,7 @@ use rusqlite::OptionalExtension;
 /// A title without its chapters, seasons, sources and rights: what a list,
 /// a filter or a search result needs.
 pub(crate) const SUMMARY_SQL: &str =
-    "json_remove(payload,'$.units','$.seasons','$.sources','$.distributionRights')";
+    "json_remove(payload,'$.units','$.seasons','$.sources','$.distributionRights','$.providerUnits')";
 
 fn raw_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> Result<&'a [u8]> {
     row.get_ref(column)?
@@ -1407,7 +1424,13 @@ fn encode_item(item: &CatalogItem, id: Uuid) -> Result<(String, String)> {
     if item.deleted {
         return Ok((payload, String::new()));
     }
-    for key in ["units", "seasons", "sources", "distributionRights"] {
+    for key in [
+        "units",
+        "seasons",
+        "sources",
+        "distributionRights",
+        "providerUnits",
+    ] {
         row.metadata.remove(key);
     }
     let latest = crate::recent_activity::latest_unit(item)?;
