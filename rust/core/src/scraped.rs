@@ -289,101 +289,91 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS rust_crawl_bindings(provider TEXT NOT NULL, external TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES rust_catalog(id) ON DELETE CASCADE, PRIMARY KEY(provider,external));
          CREATE INDEX IF NOT EXISTS rust_crawl_bindings_provider_title ON rust_crawl_bindings(provider COLLATE NOCASE,item_id,external);",
     )?;
-    backfill_single_provider_units(db)?;
     Ok(())
 }
 
-/// One-shot migration for existing libraries created before per-provider chapter
+/// On-read fallback for legacy books created before per-provider chapter
 /// tracking (`providerUnits`): if a book has chapters and is linked to exactly
-/// one active provider, attribute its current chapters to that provider.
+/// one active provider, attribute its current chapters to that provider without
+/// blocking database startup or rewriting the catalog table.
 /// Multi-provider books are intentionally left untouched so chapters are never
 /// misattributed; they are populated on the next scrape/refresh and stay fully
 /// accessible via the "Todos" selector option.
-pub(crate) fn backfill_single_provider_units(db: &rusqlite::Connection) -> Result<()> {
-    const SETTING: &str = "book_provider_units_backfilled_v1";
-    let already_done: Option<String> = db
-        .query_row(
-            "SELECT value FROM rust_settings WHERE key=?1",
-            [SETTING],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if already_done.is_some() {
+pub(crate) fn infer_single_provider_units(
+    db: &rusqlite::Connection,
+    id: Uuid,
+    item: &mut CatalogItem,
+) -> Result<()> {
+    if !item.media_type.eq_ignore_ascii_case("book") || item.metadata.contains_key("providerUnits") {
+        return Ok(());
+    }
+    let chapters = chapter_display_numbers(&item.metadata);
+    if chapters.is_empty() {
         return Ok(());
     }
 
-    let mut select_books = db.prepare(
-        "SELECT id, payload FROM rust_catalog WHERE LOWER(media_type)='book'",
-    )?;
-    let books = select_books
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut select_bindings =
-        db.prepare("SELECT provider FROM rust_crawl_bindings WHERE item_id=?1")?;
-    let mut update_payload = db.prepare("UPDATE rust_catalog SET payload=?1 WHERE id=?2")?;
-
-    for (id, payload_str) in books {
-        if !payload_str.contains("\"units\"") || payload_str.contains("\"providerUnits\"") {
-            continue;
+    let mut providers: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_provider = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed.contains('/')
+            || !provider_reference(trimmed)
+            || trimmed.eq_ignore_ascii_case("capibaratraductor")
+        {
+            return;
         }
-        let Ok(mut item) = serde_json::from_str::<CatalogItem>(&payload_str) else {
-            continue;
-        };
-        if item.metadata.contains_key("providerUnits") {
-            continue;
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            providers.push(trimmed.to_owned());
         }
-        let chapters = chapter_display_numbers(&item.metadata);
-        if chapters.is_empty() {
-            continue;
-        }
+    };
 
-        let mut providers: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push_provider = |raw: &str| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 64
-                || trimmed.contains('/')
-                || !provider_reference(trimmed)
-                || trimmed.eq_ignore_ascii_case("capibaratraductor")
-            {
-                return;
+    if let Some(online) = item.metadata.get("onlineProviders").and_then(Value::as_object) {
+        for (site, external) in online {
+            if external.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                push_provider(site);
             }
-            if seen.insert(trimmed.to_ascii_lowercase()) {
-                providers.push(trimmed.to_owned());
-            }
-        };
-
-        if let Some(online) = item.metadata.get("onlineProviders").and_then(Value::as_object) {
-            for (site, external) in online {
-                if external.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                    push_provider(site);
-                }
-            }
-        }
-        let bound = select_bindings
-            .query_map([&id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for site in bound {
-            push_provider(&site);
-        }
-
-        if providers.len() == 1 {
-            let mut map = Map::new();
-            map.insert(providers.remove(0), Value::Array(chapters));
-            item.metadata
-                .insert("providerUnits".into(), Value::Object(map));
-            let encoded = serde_json::to_string(&item)?;
-            update_payload.execute(params![encoded, id])?;
         }
     }
+    let mut select_bindings =
+        db.prepare_cached("SELECT provider FROM rust_crawl_bindings WHERE item_id=?1")?;
+    let bound = select_bindings
+        .query_map([id.to_string()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for site in bound {
+        push_provider(&site);
+    }
 
-    db.execute(
-        "INSERT OR REPLACE INTO rust_settings(key, value) VALUES(?1, '1')",
-        [SETTING],
-    )?;
+    if providers.len() == 1 {
+        let mut map = Map::new();
+        map.insert(providers.remove(0), Value::Array(chapters));
+        item.metadata
+            .insert("providerUnits".into(), Value::Object(map));
+    }
     Ok(())
+}
+
+pub(crate) fn infer_single_provider_units_bytes<'a>(
+    db: &rusqlite::Connection,
+    id: Uuid,
+    payload: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let Ok(text) = std::str::from_utf8(payload) else {
+        return Ok(std::borrow::Cow::Borrowed(payload));
+    };
+    if !text.contains("\"units\"") || text.contains("\"providerUnits\"") {
+        return Ok(std::borrow::Cow::Borrowed(payload));
+    }
+    let Ok(mut item) = serde_json::from_str::<CatalogItem>(text) else {
+        return Ok(std::borrow::Cow::Borrowed(payload));
+    };
+    infer_single_provider_units(db, id, &mut item)?;
+    if item.metadata.contains_key("providerUnits") {
+        Ok(std::borrow::Cow::Owned(serde_json::to_vec(&item)?))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(payload))
+    }
 }
 impl CatalogStore {
     pub fn import_local_sources(&self, doc: &CatalogDocument) -> Result<usize> {
@@ -1517,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn backfill_single_provider_units_migrates_only_single_provider_books_once() {
+    fn infer_single_provider_units_populates_only_single_provider_books_lazily_on_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.umddb");
         let single_online_id = Uuid::new_v4();
@@ -1565,30 +1555,18 @@ mod tests {
                 .unwrap(),
             ];
             store.import(&CatalogDocument::new(items), false).unwrap();
-            // Simulate a database written before the backfill migration existed.
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute(
                 "INSERT INTO rust_crawl_bindings(provider, external, item_id) VALUES('manhwaweb', 'solo-binding', ?1)",
                 [single_bound_id.to_string()],
             )
             .unwrap();
-            conn.execute(
-                "DELETE FROM rust_settings WHERE key='book_provider_units_backfilled_v1'",
-                [],
-            )
-            .unwrap();
         }
 
-        let reopened = CatalogStore::open(&path).unwrap();
-        assert_eq!(
-            reopened
-                .setting("book_provider_units_backfilled_v1")
-                .unwrap()
-                .as_deref(),
-            Some("1")
-        );
+        // Works even on a read-only reader connection without rewriting catalog.db at startup.
+        let reader = CatalogStore::open_read_only(&path).unwrap();
 
-        let single_online = reopened
+        let single_online = reader
             .item(single_online_id)
             .unwrap()
             .unwrap()
@@ -1599,18 +1577,17 @@ mod tests {
             json!(["1", "2"])
         );
 
-        let single_bound = reopened
-            .item(single_bound_id)
+        let public_bytes = reader
+            .encode_public_item(single_bound_id, 1 << 20)
             .unwrap()
-            .unwrap()
-            .items
-            .remove(0);
+            .unwrap();
+        let public_doc = CatalogDocument::parse(&public_bytes).unwrap();
         assert_eq!(
-            single_bound.metadata["providerUnits"]["manhwaweb"],
+            public_doc.items[0].metadata["providerUnits"]["manhwaweb"],
             json!(["10"])
         );
 
-        let multi = reopened.item(multi_id).unwrap().unwrap().items.remove(0);
+        let multi = reader.item(multi_id).unwrap().unwrap().items.remove(0);
         assert!(
             !multi.metadata.contains_key("providerUnits"),
             "multi-provider books must not guess providerUnits"

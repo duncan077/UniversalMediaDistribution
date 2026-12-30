@@ -741,7 +741,8 @@ impl CatalogStore {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let payload = public_payload(raw_text(row, 0)?, thumbnails)?;
+        let inferred = crate::scraped::infer_single_provider_units_bytes(&db, id, raw_text(row, 0)?)?;
+        let payload = public_payload(&inferred, thumbnails)?;
         let mut body = Vec::with_capacity(payload.len().saturating_add(256).min(max));
         document_prefix(&mut body, &now(), Some("Universal Media Distribution"))?;
         if body.len() + payload.len() + 2 > max {
@@ -984,7 +985,11 @@ impl CatalogStore {
 
     pub fn item(&self, id: Uuid) -> Result<Option<CatalogDocument>> {
         let connection = self.0.lock().map_err(|_| Error::Lock)?;
-        Ok(Self::item_from(&connection, id)?.map(|item| CatalogDocument::new(vec![item])))
+        let Some(mut item) = Self::item_from(&connection, id)? else {
+            return Ok(None);
+        };
+        crate::scraped::infer_single_provider_units(&connection, id, &mut item)?;
+        Ok(Some(CatalogDocument::new(vec![item])))
     }
 
     pub(crate) fn item_from(connection: &Connection, id: Uuid) -> Result<Option<CatalogItem>> {
