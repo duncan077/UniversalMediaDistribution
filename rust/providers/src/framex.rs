@@ -1,16 +1,21 @@
 use super::*;
 
-pub const FRAMEX_WEB_BASE: &str = "https://framextv.fun/";
-pub(super) const FRAMEX_API_BASES: [&str; 5] = [
-    "https://api.framextv.fun/",
+pub const FRAMEX_WEB_BASE: &str = "https://framextv.app/";
+pub(super) const FRAMEX_API_BASES: [&str; 2] = [
+    "https://api.framextv.app/",
     "https://api.framextv.pro/",
-    "https://api.framextv.tech/",
-    "https://api.framextv.xyz/",
-    "https://api.framextv.cc/",
 ];
 
 pub(super) fn is_framex_website_host(host: &str) -> bool {
-    matches!(host, "framextv.fun" | "framextv.pro" | "framextv.cc" | "framextv.tech" | "framextv.xyz")
+    matches!(
+        host,
+        "framextv.app"
+            | "framextv.pro"
+            | "framextv.fun"
+            | "framextv.cc"
+            | "framextv.tech"
+            | "framextv.xyz"
+    )
 }
 
 pub(super) fn is_framex_api_host(host: &str) -> bool {
@@ -180,7 +185,7 @@ fn map(base: &Url, v: &Value) -> Option<Entry> {
 impl Provider {
     async fn framex_json(&mut self, path: &str) -> Result<Value> {
         let initial = FRAMEX_API_BASES.iter().position(|base| *base == self.base.as_str());
-        let count = if initial.is_some() { 3 } else { 1 };
+        let count = if initial.is_some() { FRAMEX_API_BASES.len() } else { 1 };
         let mut last = Failure::new("network");
         for i in 0..count {
             if i > 0 {
@@ -473,6 +478,17 @@ fn stream_body(value: &Value) -> &Value {
     value.get("detail").filter(|v| v.is_object()).unwrap_or(value)
 }
 
+fn is_decoy_bumper(url: &Url) -> bool {
+    url.path().eq_ignore_ascii_case("/bumper.m3u8")
+        && url.host_str().is_some_and(|host| {
+            let bare = host.strip_prefix("www.").unwrap_or(host);
+            is_framex_website_host(bare)
+                || bare
+                    .split_once('.')
+                    .is_some_and(|(_, root)| is_framex_website_host(root))
+        })
+}
+
 fn stream_options(body: &Value, common: &[Value]) -> Vec<Value> {
     let mut options = Vec::new();
     let mut seen = HashSet::new();
@@ -480,7 +496,9 @@ fn stream_options(body: &Value, common: &[Value]) -> Vec<Value> {
         let Some(url) = row["url"]
             .as_str()
             .and_then(|s| Url::parse(s).ok())
-            .filter(|u| u.scheme() == "https" && umd_core::public_url::web_url(u))
+            .filter(|u| {
+                u.scheme() == "https" && umd_core::public_url::web_url(u) && !is_decoy_bumper(u)
+            })
         else {
             continue;
         };
@@ -591,8 +609,8 @@ async fn old_framex_ids_load_details_and_use_the_current_embed_origin() {
     let choices = provider.framex_streams(&entry.external_id, None, 1).await.unwrap();
     assert_eq!(choices.len(), 3);
     assert_eq!(choices[0]["tracks"][0]["language"], "es");
-    assert_eq!(choices[1]["url"], "https://framextv.fun/embed/movie/550?server=bowler");
-    assert_eq!(choices[2]["url"], "https://framextv.fun/embed/movie/550");
+    assert_eq!(choices[1]["url"], "https://framextv.app/embed/movie/550?server=bowler");
+    assert_eq!(choices[2]["url"], "https://framextv.app/embed/movie/550");
     let alternate = Url::parse(choices[1]["url"].as_str().unwrap()).unwrap();
     let stream = provider.framex_alternate_stream(&alternate).await.unwrap().unwrap();
     assert_eq!(stream["url"], "https://video.example/bowler.m3u8");
@@ -602,13 +620,20 @@ async fn old_framex_ids_load_details_and_use_the_current_embed_origin() {
 #[cfg(test)]
 #[test]
 fn upgrades_links_from_old_framex_sites_and_keeps_the_player_route() {
-    for base in [FRAMEX_WEB_BASE, "https://framextv.xyz/", "https://framextv.tech/", "https://framextv.cc/", "https://framextv.pro/"] {
+    for base in [
+        FRAMEX_WEB_BASE,
+        "https://framextv.fun/",
+        "https://framextv.xyz/",
+        "https://framextv.tech/",
+        "https://framextv.cc/",
+        "https://framextv.pro/",
+    ] {
         let root = Url::parse(base).unwrap();
         assert!(is_framex_website_root(&root));
         let url = root.join("embed/tv/1399/2/3?locale=es#player").unwrap();
         assert_eq!(
             canonical_framex_website_url(&url).unwrap().as_str(),
-            "https://framextv.fun/embed/tv/1399/2/3?locale=es#player",
+            "https://framextv.app/embed/tv/1399/2/3?locale=es#player",
         );
         assert_eq!(canonical_framex_embed_url(&url), canonical_framex_website_url(&url));
     }
@@ -642,7 +667,20 @@ async fn framex_falls_back_to_embed_when_stream_api_returns_403() {
     }));
     let choices = provider.framex_streams("movie/550", None, 1).await.unwrap();
     assert_eq!(choices.len(), 1);
-    assert_eq!(choices[0]["url"], "https://framextv.fun/embed/movie/550");
+    assert_eq!(choices[0]["url"], "https://framextv.app/embed/movie/550");
+}
+
+#[cfg(test)]
+#[test]
+fn stream_options_rejects_framex_decoy_bumper_stream() {
+    let body = json!({
+        "success": true,
+        "provider": "vega",
+        "sources": [
+            {"url": "https://edge2.framextv.app/bumper.m3u8", "quality": "1080p", "type": "hls", "server": "Vega · Alpha"}
+        ]
+    });
+    assert!(stream_options(&body, &[]).is_empty());
 }
 
 #[cfg(test)]
@@ -652,12 +690,15 @@ async fn framex_live_stream_returns_playable_hls() {
     let mut provider = Provider::open(Site::Framex).await.unwrap();
     let movie = provider.framex_streams("movie/550", None, 1).await.unwrap();
     assert!(
-        movie.iter().any(|s| s["hls"] == true),
-        "expected direct HLS source from FramexTV movie stream, got: {movie:?}"
+        movie
+            .iter()
+            .any(|s| s["hls"] == true && !s["url"].as_str().unwrap_or_default().ends_with("/bumper.m3u8")),
+        "expected direct non-bumper HLS source from FramexTV movie stream, got: {movie:?}"
     );
     let tv = provider.framex_streams("tv/1399", Some(1), 1).await.unwrap();
     assert!(
-        tv.iter().any(|s| s["hls"] == true),
-        "expected direct HLS source from FramexTV tv stream, got: {tv:?}"
+        tv.iter()
+            .any(|s| s["hls"] == true && !s["url"].as_str().unwrap_or_default().ends_with("/bumper.m3u8")),
+        "expected direct non-bumper HLS source from FramexTV tv stream, got: {tv:?}"
     );
 }
