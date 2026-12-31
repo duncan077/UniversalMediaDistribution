@@ -116,6 +116,51 @@ pub(crate) async fn fetch_media(
     .await
 }
 
+pub(crate) fn unwrap_proxy_url(url: &Url) -> Option<(Url, Option<Url>, Option<Url>)> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let is_framex_proxy = (host.ends_with(".framextv.app")
+        || host.ends_with(".framextv.pro")
+        || host.ends_with(".framextv.fun"))
+        && matches!(url.path(), "/api/proxy" | "/api/subtitles/proxy");
+    let is_lola_proxy = host == "lola.hybrows.workers.dev";
+    if !is_framex_proxy && !is_lola_proxy {
+        return None;
+    }
+    let mut inner = None;
+    let mut origin = None;
+    let mut referer = None;
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "url" if inner.is_none() => {
+                inner = Url::parse(v.as_ref()).ok().filter(web_url);
+            }
+            "origin" if origin.is_none() => {
+                origin = Url::parse(v.as_ref()).ok().filter(web_url);
+            }
+            "referer" | "ref" if referer.is_none() => {
+                referer = Url::parse(v.as_ref()).ok().filter(web_url);
+            }
+            _ => {}
+        }
+    }
+    let inner = inner?;
+    Some((inner, referer, origin))
+}
+
+fn alternate_framex_proxy(url: &Url) -> Option<Url> {
+    let host = url.host_str()?;
+    let next_host = if host.eq_ignore_ascii_case("api.framextv.app") {
+        "api.framextv.pro"
+    } else if host.eq_ignore_ascii_case("api.framextv.pro") {
+        "api.framextv.app"
+    } else {
+        return None;
+    };
+    let mut alt = url.clone();
+    alt.set_host(Some(next_host)).ok()?;
+    Some(alt)
+}
+
 pub(crate) async fn relay_media(
     url: Url,
     player_page: Option<&Url>,
@@ -124,12 +169,13 @@ pub(crate) async fn relay_media(
     let duration = Duration::from_secs(30);
     timeout(
         duration,
-        fetch_response(
+        fetch_response_with_origin(
             url,
             duration,
             player_page,
             range,
             player_page,
+            None,
             RequestKind::Relay,
         ),
     )
@@ -137,12 +183,79 @@ pub(crate) async fn relay_media(
     .map_err(|_| "La fuente tardó demasiado en responder.")?
 }
 
+pub(crate) async fn relay_media_smart(
+    url: Url,
+    player_page: Option<&Url>,
+    range: Option<&str>,
+    subtitle: bool,
+) -> CommandResult<(reqwest::Response, Option<Url>)> {
+    let duration = Duration::from_secs(30);
+    let try_direct_unwrap = |inner: Url, ref_u: Option<Url>, orig_u: Option<Url>| async move {
+        let effective_ref = ref_u.or_else(|| orig_u.clone());
+        let res = timeout(
+            duration,
+            fetch_response_with_origin(
+                inner,
+                duration,
+                None,
+                range,
+                effective_ref.as_ref(),
+                orig_u.as_ref(),
+                RequestKind::Relay,
+            ),
+        )
+        .await
+        .map_err(|_| "La fuente tardó demasiado en responder.".to_owned())??;
+        Ok::<_, String>((res, effective_ref))
+    };
+
+    // lola.hybrows.workers.dev consistently returns HTTP 451; fetch its inner URL directly.
+    if url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("lola.hybrows.workers.dev")) {
+        if let Some((inner, ref_u, orig_u)) = unwrap_proxy_url(&url) {
+            return try_direct_unwrap(inner, ref_u, orig_u).await;
+        }
+    }
+
+    match relay_media(url.clone(), player_page, range).await {
+        Ok(res) => Ok((res, player_page.cloned())),
+        Err(primary_err) => {
+            if let Some((inner, ref_u, orig_u)) = unwrap_proxy_url(&url) {
+                if let Ok(ok) = try_direct_unwrap(inner, ref_u, orig_u).await {
+                    return Ok(ok);
+                }
+                if let Some(alt) = alternate_framex_proxy(&url) {
+                    if let Ok(res) = relay_media(alt, player_page, range).await {
+                        return Ok((res, player_page.cloned()));
+                    }
+                }
+            } else if subtitle && player_page.is_some() {
+                if let Ok(res) = relay_media(url, None, range).await {
+                    return Ok((res, None));
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
 async fn fetch_response(
+    url: Url,
+    request_timeout: Duration,
+    player_page: Option<&Url>,
+    range: Option<&str>,
+    referer: Option<&Url>,
+    kind: RequestKind,
+) -> CommandResult<reqwest::Response> {
+    fetch_response_with_origin(url, request_timeout, player_page, range, referer, None, kind).await
+}
+
+async fn fetch_response_with_origin(
     mut url: Url,
     request_timeout: Duration,
     player_page: Option<&Url>,
     range: Option<&str>,
     referer: Option<&Url>,
+    explicit_origin: Option<&Url>,
     kind: RequestKind,
 ) -> CommandResult<reqwest::Response> {
     let streaming = kind == RequestKind::Relay;
@@ -181,8 +294,14 @@ async fn fetch_response(
             request = request.header(header::RANGE, range);
         }
         if let Some(page) = referer {
-            let origin = page.origin().ascii_serialization();
-            let reference = if player_page.is_some() || page.origin() == url.origin() {
+            let origin = explicit_origin
+                .unwrap_or(page)
+                .origin()
+                .ascii_serialization();
+            let reference = if player_page.is_some()
+                || explicit_origin.is_some()
+                || page.origin() == url.origin()
+            {
                 let mut page = page.clone();
                 page.set_fragment(None);
                 page.to_string()
@@ -193,6 +312,10 @@ async fn fetch_response(
                 request = request
                     .header(header::REFERER, reference)
                     .header(header::ORIGIN, origin);
+            }
+        } else if let Some(origin_url) = explicit_origin {
+            if origin_url.scheme() != "https" || url.scheme() == "https" {
+                request = request.header(header::ORIGIN, origin_url.origin().ascii_serialization());
             }
         }
         let response = request

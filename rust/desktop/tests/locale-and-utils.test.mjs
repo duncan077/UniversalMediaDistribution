@@ -13,7 +13,7 @@ import {catalogGroup, groupMedia} from "../src/catalog-types.ts";
 import {recentCatalog, unifyCatalog} from "../src/catalog-union.ts";
 import {adultFilterKey, hideAdult, isAdultTitle} from "../src/content-filter.ts";
 import {readerEdge} from "../src/reader-navigation.ts";
-import {automaticSubtitle, manualSubtitle, preferredSubtitleLanguage, trackLanguage} from "../src/subtitle-language.ts";
+import {automaticSubtitle, manualSubtitle, preferredSubtitleLanguage, prioritizeVlcTracks, trackLanguage} from "../src/subtitle-language.ts";
 import {subtitleCueTiming, subtitleDelay} from "../src/subtitle-timing.ts";
 import {
   isHttpsUrl,
@@ -182,6 +182,29 @@ test("subtitle selection survives a playback engine changing track IDs", () => {
   assert.equal(manualSubtitle([original, alternative], picked), alternative);
   assert.equal(manualSubtitle([original], picked), original);
   assert.equal(manualSubtitle([original], null), undefined);
+});
+
+test("prioritizeVlcTracks caps large subtitle lists while prioritizing preferred language and English", () => {
+  const tracks = [];
+  for (let i = 0; i < 40; i++) {
+    tracks.push({url: `https://subs.example/ar-${i}.srt`, language: "ar", label: `Arabic ${i}`});
+  }
+  for (let i = 0; i < 5; i++) {
+    tracks.push({url: `https://subs.example/en-${i}.srt`, language: "en", label: `English ${i}`});
+  }
+  for (let i = 0; i < 5; i++) {
+    tracks.push({url: `https://subs.example/es-${i}.srt`, language: "es", label: `Spanish ${i}`});
+  }
+  tracks.push({url: "https://subs.example/fr-0.srt", language: "fr", label: "French"});
+  tracks.push({url: "https://subs.example/pt-0.srt", language: "pt", label: "Portuguese"});
+
+  const picked = prioritizeVlcTracks(tracks, "es-AR", 10);
+  assert.equal(picked.length, 10);
+  assert.deepEqual(picked.slice(0, 3).map(t => t.language), ["es", "es", "es"]);
+  assert.deepEqual(picked.slice(3, 5).map(t => t.language), ["en", "en"]);
+  assert.ok(picked.some(t => t.language === "ar"));
+  assert.ok(picked.some(t => t.language === "fr"));
+  assert.ok(picked.some(t => t.language === "pt"));
 });
 
 test("catalog filters preserve the type when opening same-name books", () => {

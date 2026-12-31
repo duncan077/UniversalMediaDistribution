@@ -218,10 +218,11 @@ pub async fn native_playback(
                         .filter(umd_core::public_url::web_url);
                     tokio::time::timeout(
                         timeout,
-                        crate::streams::fetch_media(url, timeout, page.as_ref(), None, page.as_ref()),
+                        crate::streams::relay_media_smart(url, page.as_ref(), None, true),
                     )
                     .await
                     .map_err(|_| "No se pudo descargar el subtítulo.")??
+                    .0
                 };
             if !response.status().is_success() {
                 return Err("No se pudo descargar el subtítulo.".into());

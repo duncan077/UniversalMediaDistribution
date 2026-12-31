@@ -71,3 +71,51 @@ export function manualSubtitle<T extends SubtitleTrack>(tracks: readonly T[], pi
     ?? tracks.find(track => picked.label && track.label === picked.label && trackLanguage(track.language, track.label) === language)
     ?? (language ? tracks.find(track => trackLanguage(track.language, track.label) === language) : undefined);
 }
+
+/**
+ * LibVLC eagerly fetches every external subtitle slave at media open time.
+ * Passing 80+ HTTP tracks stalls startup, so keep a small prioritized subset
+ * headed by the user's preferred language and English.
+ */
+export function prioritizeVlcTracks<T extends SubtitleTrack & {url: string}>(
+  tracks: readonly T[],
+  preferredLanguage?: string,
+  maxTracks = 12,
+): T[] {
+  if (tracks.length <= maxTracks) return [...tracks];
+  const preferredBase = languageTag(preferredLanguage)
+    ? new Intl.Locale(languageTag(preferredLanguage)!).language
+    : undefined;
+  const picked: T[] = [];
+  const used = new Set<number>();
+  const addMatching = (lang: string, limit: number) => {
+    let added = 0;
+    for (let i = 0; i < tracks.length && picked.length < maxTracks && added < limit; i++) {
+      if (used.has(i)) continue;
+      const tag = trackLanguage(tracks[i].language, tracks[i].label);
+      if (tag && new Intl.Locale(tag).language === lang) {
+        used.add(i);
+        picked.push(tracks[i]);
+        added++;
+      }
+    }
+  };
+  if (preferredBase) addMatching(preferredBase, 3);
+  if (preferredBase !== "en") addMatching("en", 2);
+  const seenLangs = new Set<string>();
+  for (let i = 0; i < tracks.length && picked.length < maxTracks; i++) {
+    if (used.has(i)) continue;
+    const tag = trackLanguage(tracks[i].language, tracks[i].label);
+    const key = tag ? new Intl.Locale(tag).language : `idx:${i}`;
+    if (seenLangs.has(key)) continue;
+    seenLangs.add(key);
+    used.add(i);
+    picked.push(tracks[i]);
+  }
+  for (let i = 0; i < tracks.length && picked.length < maxTracks; i++) {
+    if (used.has(i)) continue;
+    used.add(i);
+    picked.push(tracks[i]);
+  }
+  return picked;
+}

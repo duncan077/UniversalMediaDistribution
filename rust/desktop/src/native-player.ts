@@ -4,7 +4,7 @@ import {ProviderMedia} from "./provider-playback";
 import {attachPartyPlayer} from "./party";
 import {attachPlaybackOverlay, subtitleSyncControls} from "./playback-overlay";
 import {nativeSourceUrl} from "./safety";
-import {automaticSubtitle, manualSubtitle, trackLanguage, type SubtitleSelection} from "./subtitle-language";
+import {automaticSubtitle, manualSubtitle, prioritizeVlcTracks, trackLanguage, type SubtitleSelection} from "./subtitle-language";
 import {subtitleDelay} from "./subtitle-timing";
 import type {Target} from "./player";
 
@@ -568,7 +568,13 @@ export function nativePlayer(engine:string, address:string, view:HTMLElement, he
     try {
       const initialRect=box();
       previousBox=JSON.stringify(initialRect);
-      const tracks = !android && engine === "vlc" ? sidecars.map(track => ({url:track.url,language:trackLanguage(track.language, track.label)})) : [];
+      const vlcSidecars = !android && engine === "vlc"
+        ? prioritizeVlcTracks(sidecars, options.subtitleLanguage)
+        : [];
+      const tracks = vlcSidecars.map(track => ({
+        url: track.url,
+        language: trackLanguage(track.language, track.label) ?? "und",
+      }));
       const result=await call("start",{engine,source:nativeSourceUrl(address),hls,referer,tracks,box:initialRect,quality:options.quality,
         resumePosition:resume,initiallyPaused:pauseAfterSwitch});started=true;
       if(closed){await call("close");return;}

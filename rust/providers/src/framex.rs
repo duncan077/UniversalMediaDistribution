@@ -72,8 +72,8 @@ fn embed_episode(url: &Url) -> Option<(u32, Option<u32>, u32)> {
 }
 
 const FRAMEX_FALLBACK_SERVERS: [&str; 16] = [
-    "zephyr", "cobalt", "polaris", "drift", "echo", "zenith", "alpha", "vega", "sirius",
-    "solis", "nerd", "vexa", "apex", "light", "chorus", "cygnus",
+    "polaris", "echo", "alpha", "light", "chorus", "apex", "sirius", "solis", "nerd",
+    "drift", "zenith", "cobalt", "zephyr", "vega", "vexa", "cygnus",
 ];
 
 fn valid_server(server: &str) -> bool {
@@ -472,20 +472,20 @@ impl Provider {
         if !selected.is_some_and(|s| s.eq_ignore_ascii_case(&server)) {
             return Ok(None);
         }
-        Ok(stream_options(body, &subtitles(body)).into_iter().next())
+        let common = self.framex_subtitles(body, kind, id, &suffix).await;
+        Ok(stream_options(body, &common).into_iter().next())
     }
 
     async fn framex_subtitles(&mut self, body: &Value, kind: &str, id: u32, suffix: &str) -> Vec<Value> {
-        let mut common = subtitles(body);
-        if common.is_empty() {
-            if let Ok(tracks) = self
-                .framex_json(&format!("api/subtitles?type={kind}&id={id}{suffix}"))
-                .await
-            {
-                common = subtitles(&tracks);
-            }
+        let mut combined = Vec::new();
+        if let Ok(tracks) = self
+            .framex_json(&format!("api/subtitles?type={kind}&id={id}{suffix}"))
+            .await
+        {
+            combined.extend(subtitles(&tracks));
         }
-        preferred_subtitles(common)
+        combined.extend(subtitles(body));
+        preferred_subtitles(combined)
     }
 }
 
@@ -543,20 +543,105 @@ fn stream_options(body: &Value, common: &[Value]) -> Vec<Value> {
     options
 }
 
+fn normalize_subtitle_language(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return "und".into();
+    }
+    match trimmed.as_str() {
+        "eng" | "english" | "ingles" | "inglés" => "en".into(),
+        "spa" | "spanish" | "espanol" | "español" | "castellano" => "es".into(),
+        "latin" | "latino" | "spanish (latin america)" | "latin american spanish" => "es-419".into(),
+        "european spanish" | "spanish (spain)" => "es-es".into(),
+        "por" | "portuguese" | "portugues" | "português" => "pt".into(),
+        "pob" | "brazilian portuguese" | "portuguese (brazil)" | "brazilian" => "pt-br".into(),
+        "fre" | "fra" | "french" | "frances" | "francés" => "fr".into(),
+        "ger" | "deu" | "german" | "aleman" | "alemán" => "de".into(),
+        "ita" | "italian" | "italiano" => "it".into(),
+        "jpn" | "japanese" | "japones" | "japonés" => "ja".into(),
+        "kor" | "korean" | "coreano" => "ko".into(),
+        "zho" | "chi" | "chinese" | "chino" | "mandarin" => "zh".into(),
+        "ara" | "arabic" | "arabe" | "árabe" => "ar".into(),
+        "rus" | "russian" | "ruso" => "ru".into(),
+        "pol" | "polish" | "polaco" => "pl".into(),
+        "tur" | "turkish" | "turco" => "tr".into(),
+        "dut" | "nld" | "dutch" | "holandes" | "holandés" => "nl".into(),
+        "ind" | "indonesian" | "indonesio" => "id".into(),
+        "vie" | "vietnamese" | "vietnamita" => "vi".into(),
+        "tha" | "thai" | "tailandes" | "tailandés" => "th".into(),
+        "hin" | "hindi" => "hi".into(),
+        "ben" | "bengali" => "bn".into(),
+        "fil" | "filipino" | "tagalog" => "tl".into(),
+        "heb" | "hebrew" | "hebreo" => "he".into(),
+        "gre" | "ell" | "greek" | "griego" => "el".into(),
+        "ces" | "cze" | "czech" | "checo" => "cs".into(),
+        "ron" | "rum" | "romanian" | "rumano" => "ro".into(),
+        "swe" | "swedish" | "sueco" => "sv".into(),
+        "dan" | "danish" | "danes" | "danés" => "da".into(),
+        "fin" | "finnish" | "fines" | "finés" => "fi".into(),
+        "nor" | "norwegian" | "noruego" => "no".into(),
+        "hun" | "hungarian" | "hungaro" | "húngaro" => "hu".into(),
+        "ukr" | "ukrainian" | "ucraniano" => "uk".into(),
+        "cat" | "catalan" | "catalán" => "ca".into(),
+        "fas" | "per" | "persian" | "farsi" | "persa" => "fa".into(),
+        "msa" | "may" | "malay" => "ms".into(),
+        "bul" | "bulgarian" => "bg".into(),
+        "hrv" | "croatian" => "hr".into(),
+        "srp" | "serbian" => "sr".into(),
+        "slk" | "slo" | "slovak" => "sk".into(),
+        "slv" | "slovenian" => "sl".into(),
+        _ => trimmed,
+    }
+}
+
+fn rewrite_subtitle_url(url: Url) -> Url {
+    // lola.hybrows.workers.dev returns Cloudflare HTTP 451 (error 1026);
+    // route its inner subtitle URL through FramexTV's proxy with the original origin/referer.
+    if url.host_str() == Some("lola.hybrows.workers.dev") {
+        let mut inner = None;
+        let mut origin = None;
+        let mut referer = None;
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "url" if inner.is_none() => inner = Some(v.into_owned()),
+                "origin" if origin.is_none() => origin = Some(v.into_owned()),
+                "ref" | "referer" if referer.is_none() => referer = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        if let Some(inner_str) = inner {
+            if Url::parse(&inner_str)
+                .ok()
+                .is_some_and(|u| u.scheme() == "https" && umd_core::public_url::web_url(&u))
+            {
+                if let Ok(mut proxied) = Url::parse("https://api.framextv.app/api/proxy") {
+                    {
+                        let mut qp = proxied.query_pairs_mut();
+                        if let Some(o) = origin {
+                            qp.append_pair("origin", &o);
+                        }
+                        if let Some(r) = referer {
+                            qp.append_pair("referer", &r);
+                        }
+                        qp.append_pair("url", &inner_str);
+                    }
+                    return proxied;
+                }
+            }
+        }
+    }
+    url
+}
+
 fn subtitles(v: &Value) -> Vec<Value> {
     v["subtitles"].as_array().into_iter().flatten().take(1000).filter_map(|row| {
         let url = Url::parse(row["url"].as_str()?).ok()
-            .filter(|u| u.scheme() == "https" && umd_core::public_url::web_url(u))?;
-        let language = row["lang"].as_str().or(row["language"].as_str()).map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 80).unwrap_or("und").to_ascii_lowercase();
-        let language = match language.as_str() {
-            "eng" => "en",
-            "spa" => "es",
-            "por" => "pt",
-            "pob" => "pt-br",
-            other => other,
-        };
-        let label = row["label"].as_str().unwrap_or(language).chars().take(200).collect::<String>();
+            .filter(|u| u.scheme() == "https" && umd_core::public_url::web_url(u))
+            .map(rewrite_subtitle_url)?;
+        let raw_lang = row["lang"].as_str().or(row["language"].as_str()).map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 80).unwrap_or("und");
+        let language = normalize_subtitle_language(raw_lang);
+        let label = row["label"].as_str().unwrap_or(&language).chars().take(200).collect::<String>();
         Some(json!({"url":url.to_string(),"language":language,"label":label,"default":row["isDefault"]==true}))
     }).collect()
 }
@@ -619,6 +704,7 @@ async fn old_framex_ids_load_details_and_use_the_current_embed_origin() {
                     "sources":[{"url":"https://video.example/main.m3u8","type":"hls"}],
                     "subtitles":[{"url":"https://subs.example/es.srt","lang":"spa"}]
                 }),
+                "/api/subtitles" => json!({"success":true,"subtitles":[]}),
                 path => panic!("unexpected request: {path}"),
             };
             assert!(req.url.query_pairs().any(|(key, value)| key == "id" && value == "550"));
@@ -638,7 +724,7 @@ async fn old_framex_ids_load_details_and_use_the_current_embed_origin() {
     assert_eq!(choices[0]["tracks"][0]["language"], "es");
     assert_eq!(choices[1]["url"], "https://framextv.app/embed/movie/550?server=bowler");
     assert_eq!(choices[1]["label"], "Bowler");
-    assert_eq!(choices[2]["url"], "https://framextv.app/embed/movie/550?server=zephyr");
+    assert_eq!(choices[2]["url"], "https://framextv.app/embed/movie/550?server=polaris");
     assert_eq!(choices.last().unwrap()["url"], "https://framextv.app/embed/movie/550");
     let alternate = Url::parse(choices[1]["url"].as_str().unwrap()).unwrap();
     let stream = provider.framex_alternate_stream(&alternate).await.unwrap().unwrap();
@@ -698,6 +784,35 @@ async fn framex_falls_back_to_embed_when_stream_api_returns_403() {
     let choices = provider.framex_streams("movie/550", None, 1).await.unwrap();
     assert_eq!(choices.len(), 1);
     assert_eq!(choices[0]["url"], "https://framextv.app/embed/movie/550");
+}
+
+#[cfg(test)]
+#[test]
+fn subtitles_normalize_language_names_and_rewrite_lola_worker() {
+    let body = json!({
+        "subtitles": [
+            {
+                "lang": "Spanish",
+                "label": "Spanish",
+                "url": "https://lola.hybrows.workers.dev/?origin=https%3A%2F%2Fembed.cinevu.icu&ref=https%3A%2F%2Fembed.cinevu.icu%2F&url=https%3A%2F%2Fji5341.cinvun.workers.dev%2Fsub%3Fabc"
+            },
+            {
+                "lang": "Brazilian Portuguese",
+                "label": "Portuguese (BR)",
+                "url": "https://subs5.strem.io/file/1"
+            }
+        ]
+    });
+    let parsed = subtitles(&body);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0]["language"], "es");
+    let rewritten = Url::parse(parsed[0]["url"].as_str().unwrap()).unwrap();
+    assert_eq!(rewritten.host_str(), Some("api.framextv.app"));
+    assert_eq!(rewritten.path(), "/api/proxy");
+    assert!(rewritten.query_pairs().any(|(k, v)| k == "origin" && v == "https://embed.cinevu.icu"));
+    assert!(rewritten.query_pairs().any(|(k, v)| k == "referer" && v == "https://embed.cinevu.icu/"));
+    assert!(rewritten.query_pairs().any(|(k, v)| k == "url" && v == "https://ji5341.cinvun.workers.dev/sub?abc"));
+    assert_eq!(parsed[1]["language"], "pt-br");
 }
 
 #[cfg(test)]

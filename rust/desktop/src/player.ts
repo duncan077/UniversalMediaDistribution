@@ -2291,10 +2291,19 @@ async function play(
         ?? trackLanguage(dashTrack?.lang) ?? trackLanguage(stream?.audioLanguage);
     };
     const applyDashSubtitle = (track: TextTrack | undefined) => {
-      if (!dashTracks.length || !dash?.isReady()) return;
-      const idx = track ? dashTracks.findIndex(info => track.kind === info.kind && track.language === (info.lang ?? "") &&
-        track.label === String(info.id ?? info.lang ?? "")) : -1;
-      if (dash.getCurrentTextTrackIndex() !== idx) dash.setTextTrack(idx);
+      if (dashTracks.length && dash?.isReady()) {
+        const idx = track ? dashTracks.findIndex(info => track.kind === info.kind && track.language === (info.lang ?? "") &&
+          track.label === String(info.id ?? info.lang ?? "")) : -1;
+        if (dash.getCurrentTextTrackIndex() !== idx) dash.setTextTrack(idx);
+      }
+      if (hls && hls.subtitleTracks.length) {
+        const idx = track && !trackUrls.has(track)
+          ? hls.subtitleTracks.findIndex(info =>
+              (info.name || info.lang || "") === (track.label || track.language || "")
+              && (!info.lang || !track.language || info.lang.toLowerCase() === track.language.toLowerCase()))
+          : -1;
+        if (hls.subtitleTrack !== idx) hls.subtitleTrack = idx;
+      }
     };
     viewport.append(media);
     const overlay = media instanceof HTMLVideoElement
@@ -2368,6 +2377,7 @@ async function play(
           audioSlot.hidden = audioTracks.length < 2;
           overlay?.updateCaptions();
         });
+        hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => overlay?.updateCaptions());
         hls.loadSource(mediaAddress);
         hls.attachMedia(media);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
