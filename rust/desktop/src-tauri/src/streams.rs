@@ -987,24 +987,29 @@ pub async fn resolve_video(
     filter: tauri::State<'_, crate::ad_filter::Directory>,
 ) -> CommandResult<VideoResolution> {
     let url = Url::parse(address.trim()).map_err(|_| "Enlace de video inválido.")?;
-    if web_fallback == Some(true) {
-        if let Some(player) = umd_providers::canonical_framex_embed_url(&url) {
-            if player.query_pairs().any(|(key, _)| key == "server") {
-                let selected = timeout(Duration::from_secs(12), async {
-                    let _permit = REQUESTS.try_acquire().ok()?;
-                    let mut source = crate::providers::open("framextv").await.ok()?;
-                    let stream = source.framex_alternate_stream(&player).await.ok()??;
-                    serde_json::from_value(stream).ok()
-                })
-                .await;
-                if let Ok(Some(stream)) = selected {
-                    return Ok(VideoResolution::Direct(stream));
-                }
-            }
+    if let Some(player) = umd_providers::canonical_framex_embed_url(&url) {
+        if player.query_pairs().any(|(key, _)| key == "server") {
+            let selected = timeout(Duration::from_secs(20), async {
+                let _permit = REQUESTS.acquire().await.ok()?;
+                let mut source = crate::providers::open("framextv").await.ok()?;
+                let stream = source.framex_alternate_stream(&player).await.ok()??;
+                serde_json::from_value(stream).ok()
+            })
+            .await;
+            return match selected {
+                Ok(Some(stream)) => Ok(VideoResolution::Direct(stream)),
+                Ok(None) => Err("El proveedor no ofreció una fuente compatible.".into()),
+                Err(_) => Err("La fuente tardó demasiado en responder.".into()),
+            };
+        }
+        if web_fallback == Some(true) {
             return Ok(VideoResolution::Web {
                 provider_player: player.into(),
             });
         }
+        return Err("Este video necesita el reproductor del proveedor.".into());
+    }
+    if web_fallback == Some(true) {
         if provider.as_deref() == Some("poseidon-hd2") && hosters::poseidon_title_page(&url) {
             return Ok(VideoResolution::Web {
                 provider_player: url.into(),

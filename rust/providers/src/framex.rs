@@ -71,10 +71,23 @@ fn embed_episode(url: &Url) -> Option<(u32, Option<u32>, u32)> {
     }
 }
 
+const FRAMEX_FALLBACK_SERVERS: [&str; 16] = [
+    "zephyr", "cobalt", "polaris", "drift", "echo", "zenith", "alpha", "vega", "sirius",
+    "solis", "nerd", "vexa", "apex", "light", "chorus", "cygnus",
+];
+
 fn valid_server(server: &str) -> bool {
     !server.is_empty() && server.len() <= 32 && server.bytes().all(|b| {
         b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
     })
+}
+
+fn server_label(server: &str) -> String {
+    let mut chars = server.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "FramexTV".into(),
+    }
 }
 
 pub fn canonical_framex_id(external: &str) -> Option<String> {
@@ -396,14 +409,10 @@ impl Provider {
             .await
         {
             Ok(v) => v,
-            Err(e)
-                if matches!(
-                    e.kind,
-                    "parse_or_storage_error" | "not_found" | "challenge_or_access_denied"
-                ) =>
-            {
+            Err(e) if e.kind == "challenge_or_access_denied" => {
                 return Ok(vec![web]);
             }
+            Err(e) if matches!(e.kind, "parse_or_storage_error" | "not_found") => Value::Null,
             Err(e) => return Err(e),
         };
         let body = stream_body(&v);
@@ -413,19 +422,28 @@ impl Provider {
             let current = body["provider"].as_str().or_else(|| v["provider"].as_str());
             let alternates = body["alternates"].as_array().or_else(|| v["alternates"].as_array());
             let mut seen = HashSet::new();
-            for server in alternates
+            let advertised = alternates
                 .into_iter()
                 .flatten()
                 .take(64)
-                .filter_map(Value::as_str)
+                .filter_map(Value::as_str);
+            for server in advertised
+                .chain(FRAMEX_FALLBACK_SERVERS.into_iter())
                 .filter(|server| {
-                    valid_server(server) && Some(*server) != current && seen.insert(*server)
+                    valid_server(server)
+                        && !current.is_some_and(|c| c.eq_ignore_ascii_case(server))
+                        && seen.insert(*server)
                 })
                 .take(12)
             {
                 let mut url = player.clone();
                 url.query_pairs_mut().append_pair("server", server);
-                options.push(json!({"url":url.to_string(),"label":server,"embed":true,"tracks":common}));
+                options.push(json!({
+                    "url": url.to_string(),
+                    "label": server_label(server),
+                    "embed": true,
+                    "tracks": common
+                }));
             }
         }
         options.push(web);
@@ -451,13 +469,10 @@ impl Provider {
             .await?;
         let body = stream_body(&response);
         let selected = body["provider"].as_str().or_else(|| response["provider"].as_str());
-        if selected != Some(server.as_ref()) {
+        if !selected.is_some_and(|s| s.eq_ignore_ascii_case(&server)) {
             return Ok(None);
         }
-        Ok(stream_options(body, &subtitles(body)).into_iter().next().map(|mut stream| {
-            stream["referer"] = json!(FRAMEX_WEB_BASE);
-            stream
-        }))
+        Ok(stream_options(body, &subtitles(body)).into_iter().next())
     }
 
     async fn framex_subtitles(&mut self, body: &Value, kind: &str, id: u32, suffix: &str) -> Vec<Value> {
@@ -512,7 +527,18 @@ fn stream_options(body: &Value, common: &[Value]) -> Vec<Value> {
             continue;
         }
         let tracks = preferred_subtitles(subtitles(row).into_iter().chain(common.iter().cloned()));
-        options.push(json!({"url":url.to_string(),"dash":dash,"tracks":tracks,"hls":hls,"label":format!("{} · {}",row["server"].as_str().unwrap_or("FramexTV"),row["quality"].as_str().unwrap_or("Auto"))}));
+        options.push(json!({
+            "url": url.to_string(),
+            "dash": dash,
+            "tracks": tracks,
+            "hls": hls,
+            "referer": FRAMEX_WEB_BASE,
+            "label": format!(
+                "{} · {}",
+                row["server"].as_str().unwrap_or("FramexTV"),
+                row["quality"].as_str().unwrap_or("Auto")
+            )
+        }));
     }
     options
 }
@@ -607,13 +633,17 @@ async fn old_framex_ids_load_details_and_use_the_current_embed_origin() {
     let entry = Entry { external_id: "movie:550".into(), preview: json!({}) };
     assert_eq!(provider.detail(&entry).await.unwrap().name, "Fixture");
     let choices = provider.framex_streams(&entry.external_id, None, 1).await.unwrap();
-    assert_eq!(choices.len(), 3);
+    assert_eq!(choices.len(), 14);
+    assert_eq!(choices[0]["referer"], FRAMEX_WEB_BASE);
     assert_eq!(choices[0]["tracks"][0]["language"], "es");
     assert_eq!(choices[1]["url"], "https://framextv.app/embed/movie/550?server=bowler");
-    assert_eq!(choices[2]["url"], "https://framextv.app/embed/movie/550");
+    assert_eq!(choices[1]["label"], "Bowler");
+    assert_eq!(choices[2]["url"], "https://framextv.app/embed/movie/550?server=zephyr");
+    assert_eq!(choices.last().unwrap()["url"], "https://framextv.app/embed/movie/550");
     let alternate = Url::parse(choices[1]["url"].as_str().unwrap()).unwrap();
     let stream = provider.framex_alternate_stream(&alternate).await.unwrap().unwrap();
     assert_eq!(stream["url"], "https://video.example/bowler.m3u8");
+    assert_eq!(stream["referer"], FRAMEX_WEB_BASE);
     assert_eq!(stream["tracks"][0]["url"], "https://subs.example/bowler-es.srt");
 }
 

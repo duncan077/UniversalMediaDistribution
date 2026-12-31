@@ -89,6 +89,7 @@ impl Relay {
         }
         let mut out = String::new();
         let mut variant = false;
+        let mut has_uri = false;
         for line in body.trim_start_matches('\u{feff}').lines().map(str::trim) {
             if line.starts_with("#EXT-X-DEFINE") || line.contains("{$") {
                 return Err("La lista HLS usa variables externas.".into());
@@ -119,6 +120,7 @@ impl Relay {
                                 },
                             )?,
                         );
+                        has_uri = true;
                         at = span.end();
                     }
                     if at == 0 {
@@ -139,8 +141,12 @@ impl Relay {
                     base.join(line).map_err(|_| "Dirección HLS inválida.")?,
                     kind,
                 )?);
+                has_uri = true;
             }
             out.push('\n');
+        }
+        if !has_uri {
+            return Err("Lista HLS vacía.".into());
         }
         Ok(out)
     }
@@ -206,7 +212,7 @@ async fn start_relay<'a>(
             listener.local_addr().map_err(|e| e.to_string())?
         ),
         resources: Default::default(),
-        permits: Arc::new(Semaphore::new(6)),
+        permits: Arc::new(Semaphore::new(12)),
         quality,
     };
     let token = relay.token;
@@ -382,7 +388,12 @@ async fn resource(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(permit) = relay.permits.clone().try_acquire_owned() else {
+    let Ok(Ok(permit)) = tokio::time::timeout(
+        Duration::from_secs(10),
+        relay.permits.clone().acquire_owned(),
+    )
+    .await
+    else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let subtitle = matches!(resource.kind, Kind::Subtitle | Kind::VlcSubtitle);
@@ -475,7 +486,10 @@ async fn resource(
             builder = builder.header(key, v);
         }
     }
-    let mime = if mime.starts_with("video/") || mime.starts_with("audio/") {
+    let mime = if mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("text/vtt")
+    {
         &mime
     } else {
         "application/octet-stream"
